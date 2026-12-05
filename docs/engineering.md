@@ -61,6 +61,8 @@ flowchart TB
 
 在业务包的 `specialist.py` 定义稳定 ID、展示资料、派单说明、工具工厂和执行指令，将定义加入应用装配。具备上述字段的专员可使用通用执行器，沿用工作台分派、补充、恢复、历史和运行详情。当前登记生成 PromptOps 路由契约，应用启动时初始化相应版本。若已有部署依赖旧派单契约，需在新契约下重新核对和部署相应提示。[专员契约](../src/agent/workspace/registry.py) · [应用装配](../src/agent/workspace/bootstrap.py) · [通用专员验收样例](../tests/agent/registered_archive_fixture.py)
 
+自定义专员的指令和工具仍由各自的定义提供，工具表按本次运行和已选专员构建。新增专员会生成新的主 Agent 路由契约。现有专员的 ID 和工具定义继续使用，已暂停的 Run 按检查点保存的 ID 恢复。新增专员仍会改变主 Agent 的可选路由，改动后应重跑代表性的分派用例。
+
 通过 `PublicSkill.publish()` 提供批准公开的静态正文和每个工具的用法。能力目录会在当前会话范围内投影实际可用的工具及其绑定。旧版本兼容快照由同一组公开定义生成，维护内置专员的公开文案时可运行 `python -m src.api.routes.workspace.directory > frontend/src/services/bundledSkillCatalog.json`。[目录实现](../src/api/routes/workspace/directory.py) · [工作台能力页](../frontend/src/components/SpecialistDirectory.tsx)
 
 ### 学习陪练和报考备考

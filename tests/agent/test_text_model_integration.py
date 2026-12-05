@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import pytest
 from aiohttp import web
@@ -54,6 +55,8 @@ class TextUpstream:
         self.error = None
         self.truncate = False
         self.malformed = False
+        self.archive_asks_in_prose = False
+        self.archive_argument = {}
         self.delay = 0.0
         self.route_reply = {"route": "seo", "needs_page": True, "target_index": 1}
 
@@ -110,13 +113,15 @@ class TextUpstream:
             }]}], "tool_calls"
         elif "archive_lookup" in tools and any(message["role"] == "tool" for message in messages):
             deltas, finish = [{"content": "合成档案编号已核对。"}], "stop"
+        elif "archive_lookup" in tools and self.archive_asks_in_prose:
+            deltas, finish = [{"content": "请先提供档案编号。"}], "stop"
         elif any(message["role"] == "tool" for message in messages):
             deltas, finish = [{"content": "已读取"}, {"content": "合成回执。"}], "stop"
         else:
             if "seo_page_metadata" in tools:
                 name, arguments = "seo_page_metadata", {"url": TARGET}
             elif "archive_lookup" in tools:
-                name, arguments = "archive_lookup", {}
+                name, arguments = "archive_lookup", self.archive_argument
             else:
                 name, arguments = "calculator", {"expression": "2 + 3"}
             fragments = [json.dumps(arguments)[:8], json.dumps(arguments)[8:]]
@@ -445,16 +450,20 @@ async def test_one_registration_drives_promptops_tools_and_recovery(pg_url, tmp_
         )
         await prompts.promote(deployed["prompt_id"], override["id"], environment="production")
         async with model_api(tmp_path, monkeypatch) as (client, upstream, manager):
-            monkeypatch.setattr(chat, "workspace_specialists", specialists)
             monkeypatch.setattr(chat, "seo_chat_harness_store", store)
             monkeypatch.setattr(chat, "seo_agent_system_service", SeoAgentSystemService(business_db))
             monkeypatch.setattr(runtime.structured_model_automation.model_runner, "prompt_registry", prompts)
+            original_directory = (await client.get("/api/v1/chat/tools")).json()["specialists"]
+            monkeypatch.setattr(chat, "workspace_specialists", specialists)
+            for previous in workspace_specialists:
+                assert specialists.get(previous.id) is previous
+                specialists.check_saved_route({"route": previous.id, "active_agent": previous.id})
             upstream.route_reply = {"route": ARCHIVE_SPECIALIST.id, "needs_page": False}
 
-            async def start(conversation_id):
+            async def start(conversation_id, question="请核对合成档案。"):
                 response = await client.post("/api/v1/chat/runs", json={
                     "conversation_id": conversation_id,
-                    "messages": [{"role": "user", "content": "请核对合成档案。"}],
+                    "messages": [{"role": "user", "content": question}],
                 })
                 assert response.status_code == 201, response.text
                 receipt = response.json()
@@ -465,6 +474,7 @@ async def test_one_registration_drives_promptops_tools_and_recovery(pg_url, tmp_
             def payloads(detail, event):
                 return [item["payload"] for item in detail["events"] if item["event_type"] == event]
 
+            upstream.archive_asks_in_prose = True
             path = await start("archive-run")
             initial = (await client.get(path)).json()
             assert initial["status"] == "WAITING_FOR_INPUT", initial["error_message"]
@@ -474,9 +484,14 @@ async def test_one_registration_drives_promptops_tools_and_recovery(pg_url, tmp_
             model_system = upstream.requests[0][1]["messages"][0]["content"]
             assert marker in model_system and ARCHIVE_SPECIALIST.routing_prompt in model_system
             assert f'"{ARCHIVE_SPECIALIST.id}"' in model_system
-            assert [tool["function"]["name"] for tool in upstream.requests[1][1]["tools"]] == ["archive_lookup"]
+            assert not payloads(initial, "run.completed")
+            [started] = payloads(initial, "tool.started")
+            assert started["name"] == "archive_lookup"
+            assert waiting["tool_call_id"] == started["tool_call_id"]
+            assert len(upstream.requests) == 1
 
             directory = (await client.get("/api/v1/chat/tools")).json()["specialists"]
+            assert [item for item in directory if item["agent"] != ARCHIVE_SPECIALIST.id] == original_directory
             row = next(item for item in directory if item["agent"] == ARCHIVE_SPECIALIST.id)
             [skill] = row["skills"]
             assert skill["tools"] == ["archive_lookup"]
@@ -484,6 +499,13 @@ async def test_one_registration_drives_promptops_tools_and_recovery(pg_url, tmp_
             assert ARCHIVE_SPECIALIST.public_skills[0].instruction in str(row)
             assert all(text not in str(row) for text in (marker, "内部运行条件", ARCHIVE_SPECIALIST.instructions))
 
+            added_while_waiting = replace(
+                ARCHIVE_SPECIALIST, id="archive_secondary", public_skills=(),
+            )
+            monkeypatch.setattr(chat, "workspace_specialists", SpecialistRegistry(
+                (*specialists, added_while_waiting), handoffs=specialists.handoffs,
+            ))
+            before_resume = len(upstream.requests)
             body = {"request_id": waiting["request_id"], "answer": "ARCH-001"}
             retried = await client.post(f"{path}/input", json=body)
             assert retried.is_success and retried.json()["run_id"] == initial["id"]
@@ -494,7 +516,24 @@ async def test_one_registration_drives_promptops_tools_and_recovery(pg_url, tmp_
             assert result["result"]["data"] == {"archive_id": "ARCH-001", "source": "合成档案库"}
             [done] = payloads(final, "agent.completed")
             assert done["agent_run_id"] == assigned["agent_run_id"]
-            assert (await client.post(f"{path}/input", json=body)).json()["run_id"] == initial["id"]
+            assert result["tool_call_id"] == waiting["tool_call_id"]
+            assert (await client.post(f"{path}/input", json=body)).json()["replayed"] is True
+            assert (await client.get(path)).json()["events"] == final["events"]
+            resumed_requests = upstream.requests[before_resume:]
+            assert all(request.get("response_format") is None for _, request in resumed_requests)
+            monkeypatch.setattr(chat, "workspace_specialists", specialists)
+
+            upstream.archive_asks_in_prose = False
+            upstream.archive_argument = {"archive_id": "ARCH-027"}
+            before_direct = len(upstream.requests)
+            direct = (await client.get(await start("archive-direct", "请核对合成档案 ARCH-027。"))).json()
+            assert direct["status"] == "COMPLETED", direct["error_message"]
+            assert not payloads(direct, "run.waiting_for_input")
+            [direct_result] = payloads(direct, "tool.completed")
+            assert direct_result["result"]["data"]["archive_id"] == "ARCH-027"
+            direct_model = next(request for _, request in upstream.requests[before_direct:] if request.get("tools"))
+            assert [tool["function"]["name"] for tool in direct_model["tools"]] == ["archive_lookup"]
+            upstream.archive_asks_in_prose = True
 
             upstream.route_reply = {"route": "unregistered_route", "needs_page": False}
             unknown = (await client.get(await start("unknown-route"))).json()
