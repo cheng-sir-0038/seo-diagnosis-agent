@@ -755,8 +755,6 @@ async def test_trip_collects_conditions_rechecks_time_and_saves_once(workspace, 
             "kind": "hotel", "name": "测试宾馆", "quote": quote, "amount": 400,
             "check_in": "2026-11-26", "check_out": "2026-11-28", "room_type": "大床房",
             "price_basis": "night", "full_price": True,
-        }, {
-            "kind": "hotel", "name": "模型自造宾馆", "quote": "模型自造宾馆每晚 20元", "amount": 20,
         }]},
         {"request": {"arrive_by": "2026-11-26T12:30:00+08:00"}},
         {"request": {"return_on": "2026-11-29"}},
@@ -784,7 +782,6 @@ async def test_trip_collects_conditions_rechecks_time_and_saves_once(workspace, 
         assert comparison["weather"]["source"] == "open_meteo"
         assert any(source["status"] == "error" for source in comparison["providers"])
         assert {offer["source"] for offer in comparison["offers"]} == {"flyai", "user"}
-        assert all("模型自造" not in offer["name"] for offer in comparison["offers"])
         assert {tool["agent_run_id"] for tool in payloads(first_plan, "tool.completed")} == {
             agent_run_id,
         }
@@ -821,6 +818,85 @@ async def test_trip_collects_conditions_rechecks_time_and_saves_once(workspace, 
         stored = (await chat.seo_chat_harness_store.latest_dispatch_state("conversation"))["travel"]
         assert [revision["revision"] for revision in stored["versions"]] == [1, 2, 3]
         assert stored["snapshot"]["selected_plan_id"] == selected["selected_plan_id"]
+
+
+
+@pytest.mark.asyncio
+async def test_trip_explains_rejected_quotes_and_resumes_same_run(workspace, monkeypatch):
+    monkeypatch.setattr("src.travel_agent.workflow.china_today", lambda: date(2026, 12, 5))
+    calls = []
+
+    async def empty_source(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"status": "no_results", "items": []}
+
+    monkeypatch.setattr(flyai, "search_transport", empty_source)
+    monkeypatch.setattr(flyai, "search_hotels", empty_source)
+    monkeypatch.setattr(travel_context, "trip_weather", empty_source)
+
+    outbound = {
+        "kind": "outbound", "name": "测试去程", "quote": "测试去程两人合计1000元含税费",
+        "amount": 1000, "price_basis": "total", "full_price": True, "mode": "rail",
+        "departs_at": "2026-12-10T09:00:00+08:00",
+    }
+    inbound = {
+        **outbound, "kind": "return", "name": "测试返程",
+        "quote": "测试返程两人合计1000元含税费", "departs_at": "2026-12-12T14:00:00+08:00",
+    }
+    hotel = {
+        "kind": "hotel", "name": "测试酒店",
+        "quote": "测试酒店12月10日入住12月12日退房大床房每晚800元含税费",
+        "check_in": "2026-12-10", "check_out": "2026-12-12", "room_type": "大床房",
+        "amount": 800, "price_basis": "night", "full_price": True,
+    }
+    new_inbound = {**inbound, "departs_at": "2026-12-11T14:00:00+08:00"}
+    new_hotel = {**hotel, "check_out": "2026-12-11", "quote": hotel["quote"].replace("12日", "11日")}
+    workspace.models.decisions.extend([
+        {"route": "travel", "travel": {
+            "request": {
+                "origin": "上海", "destination": "武汉", "depart_on": "2026-12-10",
+                "return_on": "2026-12-12", "transport": "round_trip", "lodging": True,
+                "travelers": 2, "rooms": 1, "budget_cny": 3500,
+            },
+            "supplied_offers": [outbound, inbound, {**hotel, "quote": hotel["quote"].removeprefix("测试酒店")}],
+        }},
+        {"supplied_offers": [{**hotel, "quote": "模型虚构的报价"}]},
+        {"supplied_offers": [hotel]},
+        {"request": {"return_on": "2026-12-11"}, "supplied_offers": [new_inbound, new_hotel]},
+    ])
+    async with workspace.serve() as api:
+        receipt, events = await ask(api, "上海到武汉出差。" + "\n".join(
+            item["quote"] for item in (outbound, inbound, hotel)
+        ))
+        assert events[-1]["type"] == "run.waiting_for_input"
+        assert not calls
+        prompt = payloads(events, "message.completed")[-1]["content"]
+        assert "测试酒店" in prompt and "报价片段里缺少候选名称" in prompt
+
+        rejected, _, _ = await answer_waiting(api, receipt, events, hotel["quote"])
+        assert not calls
+        assert "报价片段无法在你的消息中核对" in payloads(rejected, "message.completed")[-1]["content"]
+
+        baseline, path, body = await answer_waiting(api, receipt, rejected, hotel["quote"])
+        first = travel_result(baseline, COMPARE)
+        assert first["revision"] == 1
+        assert first["plans"][0]["known_cost"] == "3600"
+        assert first["plans"][0]["budget_status"] == "exceeded"
+        assert first["plans"][0]["cost_items"]["hotel"]["amount"] == "1600"
+        call_count = len(calls)
+        assert (await api.post(path, json=body)).json()["replayed"] is True
+        assert len(calls) == call_count
+
+        revised, _, _ = await answer_waiting(
+            api, receipt, baseline, "返程和退房改到12月11日。" + new_inbound["quote"] + new_hotel["quote"],
+        )
+        second = travel_result(revised, COMPARE)
+        assert second["revision"] == 2
+        assert travel_result(revised, TRANSPORT).keys() == {"return"}
+        assert second["plans"][0]["known_cost"] == "2800"
+        assert second["plans"][0]["budget_status"] == "within"
+        assert second["plans"][0]["cost_items"]["hotel"]["amount"] == "800"
+        assert second["offers"][0] == first["offers"][0]
 
 
 def followup_answer(events, command, revision=None):

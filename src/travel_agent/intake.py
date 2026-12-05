@@ -151,10 +151,20 @@ def _priced_amount(offer: SuppliedOffer) -> tuple[str | None, str | None]:
     return str(offer.amount), currency
 
 
-def supplied_offers(intake: TravelIntake, text: str) -> list[dict]:
-    results = []
-    for offer in intake.supplied_offers:
+def supplied_offers(intake: TravelIntake, text: str) -> tuple[list[dict], list[dict]]:
+    accepted = []
+    rejected = []
+    for index, offer in enumerate(intake.supplied_offers, 1):
         if offer.quote not in text or offer.name not in offer.quote:
+            rejected.append({
+                "direction": offer.kind.value,
+                "name": offer.name if offer.name in text else None,
+                "index": index,
+                "reason": (
+                    "报价片段无法在你的消息中核对"
+                    if offer.quote not in text else "报价片段里缺少候选名称"
+                ),
+            })
             continue
         record = offer.model_dump(mode="json", exclude={"kind", "quoted_at"})
         for field in ("from_stop", "to_stop", "address", "fare_class", "room_type", "terms"):
@@ -187,5 +197,5 @@ def supplied_offers(intake: TravelIntake, text: str) -> list[dict]:
             booking_url=_source_link(offer.booking_url, offer.quote),
             queried_at=offer.quoted_at.isoformat() if offer.quoted_at else None,
         )
-        results.append(record)
-    return results
+        accepted.append(record)
+    return accepted, rejected

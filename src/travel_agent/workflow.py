@@ -120,7 +120,26 @@ def _merge(data: dict, intake: TravelIntake, text: str) -> None:
         bound = _bind_conditions(request, item["direction"])
         if all(bound.get(key) == value for key, value in saved["conditions"].items()):
             offers[item["id"]] = {"offer": item, "conditions": bound}
-    for item in supplied_offers(intake, text):
+    accepted, rejected = supplied_offers(intake, text)
+    pending = {
+        (item["direction"], item["name"] or item["index"]): item
+        for item in data.get("rejected_quotes", [])
+    }
+    for direction in ("outbound", "return", "hotel"):
+        unmatched = {
+            item["name"] for item in accepted
+            if item["direction"] == direction and (direction, item["name"]) not in pending
+        }
+        unnamed = [key for key in pending if key[0] == direction and isinstance(key[1], int)]
+        if unmatched and len(unmatched) == len(unnamed):
+            for key in unnamed:
+                pending.pop(key)
+    for item in accepted:
+        pending.pop((item["direction"], item["name"]), None)
+    for item in rejected:
+        pending[item["direction"], item["name"] or item["index"]] = item
+    data["rejected_quotes"] = list(pending.values())
+    for item in accepted:
         offers[item["id"]] = {
             "offer": item,
             "conditions": _bind_conditions(request, item["direction"]),
@@ -436,7 +455,9 @@ async def run_travel(
                 await _finish(executor, run, "本次行程规划已结束。")
                 return
             match = _SELECT.fullmatch(pending.answer)
-            if match and (match[1] or (data.get("snapshot") or {}).get("request") == data["request"]):
+            if match and not data.get("rejected_quotes") and (
+                match[1] or (data.get("snapshot") or {}).get("request") == data["request"]
+            ):
                 await _save(executor, run, data, int(match[1] or match[2]))
                 return
             needs_extraction = data.get("processed_input") != pending.request_id
@@ -471,6 +492,21 @@ async def run_travel(
                     run.token_usage[key] = run.token_usage.get(key, 0) + count
                 _merge(data, extraction.output, pending.answer)
                 data["processed_input"] = pending.request_id
+
+        if rejected_quotes := data.get("rejected_quotes"):
+            labels = {"outbound": "去程", "return": "返程", "hotel": "酒店"}
+            details = []
+            for item in rejected_quotes:
+                label = labels[item["direction"]]
+                candidate = item["name"] or f"第 {item['index']} 条"
+                details.append(f"{label}（{candidate}）：{item['reason']}。")
+            await _wait(
+                executor, run,
+                ["请按候选名称补全有问题的报价，把名称、日期、金额和计价单位写在同一条里。"
+                 "如果同方向有多条无法区分，请一次补全该方向的待确认报价。"],
+                "以下报价暂未通过校验：\n" + "\n".join(details),
+            )
+            return
 
         request = TripRequest.model_validate(data["request"])
         questions = _questions(request)
