@@ -4,7 +4,7 @@ from src.agent.harness.store import AgentChatHarnessStore
 from src.agent.providers.factory import require_text_model
 from src.agent.run_manager import run_manager
 from src.core.cache import cache_manager
-from src.core.config import settings
+from src.core.config import Settings, settings
 from src.facade.data_facade import facade
 from src.observability.runtime import observability_client
 from src.promptops.optimization import PromptOptimizationLoop
@@ -124,9 +124,9 @@ workbench_service = WorkbenchService(seo_agent_database)
 seo_data_tool_bridge = SeoDataToolBridge(facade, observability=observability_client)
 
 
-def build_structured_model():
-    """Use the shared text model selection for routing and SEO structured output."""
-    selected = require_text_model(settings)
+def build_structured_model(*, reference: str | None = None, config: Settings | None = None):
+    """Adapt the same text model policy to JSON and function-call structured output."""
+    selected = require_text_model(config or settings, reference=reference)
     if selected.provider == "openai":
         return ChatOpenAI(
             api_key=selected.api_key, base_url=selected.base_url, model=selected.model,

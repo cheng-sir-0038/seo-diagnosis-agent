@@ -1066,6 +1066,9 @@
 .workspace-source-group li > small { color: #536078; white-space: nowrap; }
 .workspace-source-form { display: grid; gap: 12px; margin: 10px 0; }
 .workspace-source-form label { display: grid; gap: 5px; }
+.workspace-model-select { display: grid; gap: 5px; min-width: 0; }
+.workspace-model-directory-status { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: start; }
+.workspace-model-directory-status .workspace-resource-hint { margin: 0; }
 .workspace-source-field { display: flex; align-items: flex-end; gap: 4px; }
 .workspace-source-field label { flex: 1; min-width: 0; }
 .workspace-source-form label:has(.ant-switch) { grid-template-columns: 1fr auto; align-items: center; }

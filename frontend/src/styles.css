@@ -2413,7 +2413,8 @@ a:focus-visible,
     scroll-behavior: auto !important;
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    /* Keep popup offsets immediate when the library measures their placement. */
+    transition: none !important;
   }
 }
 

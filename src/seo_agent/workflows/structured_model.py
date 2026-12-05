@@ -49,6 +49,12 @@ class StructuredModelRunner:
         self.model_factory, self.prompt_registry = model_factory, prompt_registry
         self.observability, self.prompt_environment = observability, prompt_environment
 
+    def with_model_factory(self, factory: Callable[[], StructuredModel]) -> StructuredModelRunner:
+        return StructuredModelRunner(
+            model_factory=factory, prompt_registry=self.prompt_registry,
+            observability=self.observability, prompt_environment=self.prompt_environment,
+        )
+
     async def invoke(
         self,
         *,

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from src.core.source_settings import read_source_settings
@@ -27,6 +27,13 @@ from src.core.source_settings import read_source_settings
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OPENAI_MODEL = "gpt-5.4-mini"
 TextModelProvider = Literal["openai", "deepseek"]
+
+
+def parse_model_reference(reference: str) -> tuple[TextModelProvider, str] | None:
+    provider, _, model = reference.partition("/")
+    if provider in ("openai", "deepseek") and public_model_id(model):
+        return provider, model
+    return None
 
 
 def public_model_id(value: object, api_key: str = "") -> str | None:
@@ -47,8 +54,15 @@ class TextModelConfig:
     timeout: float
 
     @property
+    def missing_fields(self) -> tuple[str, ...]:
+        return tuple(name for name, value in (
+            ("api_key", self.api_key.get_secret_value()), ("model", self.model),
+            ("base_url", self.base_url),
+        ) if not value)
+
+    @property
     def configured(self) -> bool:
-        return bool(self.model and self.api_key.get_secret_value() and self.base_url)
+        return not self.missing_fields
 
 
 class Settings(BaseSettings):
@@ -82,6 +96,7 @@ class Settings(BaseSettings):
         env_file=(PROJECT_ROOT / ".env", PROJECT_ROOT / ".env.local"),
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     @classmethod
@@ -173,6 +188,7 @@ class Settings(BaseSettings):
 
     # ---- Agent / SEO 文本模型 ----
     agent_model_provider: Literal["auto", "openai", "deepseek"] = "auto"
+    agent_model_overrides: dict[str, str | None] = Field(default_factory=dict, repr=False)
     deepseek_api_key: str = Field(default="", repr=False)
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-v4-flash"
@@ -248,8 +264,29 @@ class Settings(BaseSettings):
     # 衍生属性 / 便捷方法
     # ============================================================
 
-    def text_model(self, provider: TextModelProvider | None = None) -> TextModelConfig | None:
-        """Resolve the main text model from startup settings without any network check."""
+    @field_validator("agent_model_overrides")
+    @classmethod
+    def validate_model_overrides(cls, overrides: dict[str, str | None]) -> dict[str, str | None]:
+        if any(not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key) or (
+            reference is not None and not parse_model_reference(reference)
+        ) for key, reference in overrides.items()):
+            raise ValueError("专员模型必须使用 openai/型号 或 deepseek/型号。")
+        return overrides
+
+    def safe_model_id(self, model: object) -> str | None:
+        candidate = public_model_id(model, self.openai_api_key.get_secret_value().strip())
+        return public_model_id(candidate, self.deepseek_api_key.strip())
+
+    def text_model(
+        self, provider: TextModelProvider | None = None, *, reference: str | None = None,
+    ) -> TextModelConfig | None:
+        """Resolve the default or explicitly assigned text model without a network call."""
+        model = None
+        if reference is not None:
+            parsed = parse_model_reference(reference)
+            if parsed is None:
+                return None
+            provider, model = parsed
         openai_key = self.openai_api_key.get_secret_value().strip()
         deepseek_key = self.deepseek_api_key.strip()
         if provider is None:
@@ -263,11 +300,11 @@ class Settings(BaseSettings):
                 return None
         if provider == "openai":
             return TextModelConfig(
-                provider, public_model_id(self.openai_model.strip(), openai_key) or "",
+                provider, self.safe_model_id(model or self.openai_model.strip()) or "",
                 SecretStr(openai_key), self.openai_base_url.strip(), self.openai_request_timeout,
             )
         return TextModelConfig(
-            provider, public_model_id(self.deepseek_model.strip(), deepseek_key) or "",
+            provider, self.safe_model_id(model or self.deepseek_model.strip()) or "",
             SecretStr(deepseek_key), self.deepseek_base_url.strip(), self.deepseek_request_timeout,
         )
 

@@ -27,14 +27,25 @@ export interface SourceField {
   required: boolean
   editable: boolean
   configured: boolean
+  effective_configured?: boolean
+  restart_required?: boolean
   options?: { value: string, label: string }[]
-  value?: string
+  value?: string | null
 }
 
 export interface TextModelStatus {
   provider: 'openai' | 'deepseek'
   model: string | null
   configured: boolean
+}
+
+export type ModelDirectoryFailure = 'invalid_base_url' | 'authentication' | 'forbidden' | 'endpoint'
+  | 'rate_limit' | 'timeout' | 'connection' | 'invalid_response' | 'upstream' | 'workspace'
+
+export interface ProviderModelList {
+  status: 'loaded' | 'missing_key' | 'unavailable'
+  models: string[]
+  reason?: ModelDirectoryFailure
 }
 
 export interface WorkspaceSource {
@@ -47,4 +58,12 @@ export interface WorkspaceSource {
   fields: SourceField[]
   text_model?: TextModelStatus | null
   pending_text_model?: TextModelStatus | null
+  model_missing?: ('api_key' | 'model' | 'base_url')[]
+  model_assignment?: {
+    editable: boolean
+    inherited: boolean
+    pending_inherited: boolean
+    saved_provider: TextModelStatus['provider'] | null
+    saved_model: string | null
+  }
 }

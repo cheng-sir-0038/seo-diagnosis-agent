@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
 import bundledSkillCatalog from '../services/bundledSkillCatalog.json'
 import { loadProductConfig, saveProductConfig } from '../services/productApi'
+import { clearProviderModelCache } from '../services/workspaceApi'
 import type { SpecialistDirectoryData } from '../types/agent'
 
 const json = (data: unknown, status = 200) =>
@@ -38,6 +39,7 @@ const seoDirectory = {
 
 describe('business chat workspace', () => {
   beforeEach(() => {
+    clearProviderModelCache()
     window.localStorage.clear()
     window.sessionStorage.clear()
     window.history.replaceState(null, '', '/')
@@ -126,6 +128,151 @@ describe('business chat workspace', () => {
     expect(screen.getByText('当前模型：OpenAI / openai-current')).toBeVisible()
     expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/workspace/sources/agent_model'), expect.objectContaining({
       method: 'PATCH', body: JSON.stringify({ agent_model_provider: 'deepseek' }),
+    }))
+  })
+
+  it('shows a loaded OpenAI Key separately and lets a specialist override or inherit', async () => {
+    const openai = {
+      id: 'openai', name: 'OpenAI', group: '模型', mode: 'unconfigured', restart_required: false,
+      text_model: { provider: 'openai', model: null, configured: false }, model_missing: ['model'],
+      fields: [{ id: 'openai_api_key', label: 'API Key', kind: 'secret', editable: true,
+        configured: true, effective_configured: true }],
+    }
+    const active = { provider: 'openai', model: 'workspace-default', configured: true }
+    const seo = {
+      id: 'specialist_model:seo', name: 'SEO / GEO', group: '专员模型', mode: 'configured', restart_required: false,
+      fields: [], text_model: active,
+      model_assignment: { editable: true, inherited: true, pending_inherited: true, saved_provider: null, saved_model: null },
+    }
+    const ruleBased = { id: 'specialist_model:learning', name: '学习陪练', group: '专员模型', mode: 'local', fields: [] }
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith('/workspace/sources/deepseek/models')) {
+        return json({ status: 'loaded', models: ['seo-editor', 'deepseek-other'] })
+      }
+      if (init?.method === 'PATCH' && String(input).endsWith('/workspace/sources/specialist_model%3Aseo')) {
+        const inherited = JSON.parse(String(init.body)).model === ''
+        const next = {
+          ...seo, restart_required: !inherited,
+          pending_text_model: inherited ? undefined : { provider: 'deepseek', model: 'seo-editor', configured: true },
+          model_assignment: {
+            ...seo.model_assignment, pending_inherited: inherited,
+            saved_provider: inherited ? null : 'deepseek', saved_model: inherited ? null : 'seo-editor',
+          },
+        }
+        return json([openai, next, ruleBased])
+      }
+      return json(String(input).endsWith('/workspace/sources') ? [openai, seo, ruleBased] : [])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    window.history.replaceState(null, '', '/#/sources')
+    render(<App />)
+    expect(await screen.findByText('API Key 已加载')).toBeVisible()
+    expect(screen.getByText('待配置：模型名称')).toBeVisible()
+    const specialists = within(screen.getByRole('region', { name: '专员模型' }))
+    expect(specialists.getByText('本地规则')).toBeVisible()
+    expect(specialists.queryByRole('button', { name: /学习陪练/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '配置 OpenAI' }))
+    const keyDialog = within(await screen.findByRole('dialog', { name: '配置 OpenAI' }))
+    await waitFor(() => expect(keyDialog.getByText('当前已加载')).toBeVisible())
+    expect(keyDialog.getByLabelText('API Key')).toHaveValue('')
+    fireEvent.click(keyDialog.getByRole('button', { name: /取\s*消/ }))
+
+    const edit = specialists.getByRole('button', { name: '配置 SEO / GEO 模型' })
+    fireEvent.click(edit)
+    const dialog = within(await screen.findByRole('dialog', { name: '配置 SEO / GEO 模型' }))
+    fireEvent.mouseDown(dialog.getByRole('combobox', { name: '模型服务' }))
+    fireEvent.click(await screen.findByText('DeepSeek', { exact: true }))
+    expect(dialog.getByRole('button', { name: '保存配置' })).toBeDisabled()
+    const picker = dialog.getByRole('combobox', { name: '模型名称' })
+    fireEvent.mouseDown(picker)
+    fireEvent.change(picker, { target: { value: 'editor' } })
+    fireEvent.click(await screen.findByText('seo-editor', { selector: '.ant-select-item-option-content' }))
+    fireEvent.click(dialog.getByRole('button', { name: '保存配置' }))
+    expect(await specialists.findByText('重启后：DeepSeek / seo-editor')).toBeVisible()
+    expect(specialists.getByText('继承默认：OpenAI / workspace-default')).toBeVisible()
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('specialist_model%3Aseo'), expect.objectContaining({
+      method: 'PATCH', body: JSON.stringify({ model: 'deepseek/seo-editor' }),
+    }))
+
+    fireEvent.click(edit)
+    const saved = within(await screen.findByRole('dialog', { name: '配置 SEO / GEO 模型' }))
+    await waitFor(() => expect(saved.getByText('seo-editor', { exact: true })).toBeVisible())
+    fireEvent.mouseDown(saved.getByRole('combobox', { name: '模型服务' }))
+    fireEvent.click(await screen.findByText('继承默认模型', { exact: true }))
+    fireEvent.click(saved.getByRole('button', { name: '保存配置' }))
+    await waitFor(() => expect(specialists.queryByText('重启后：DeepSeek / seo-editor')).toBeNull())
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('specialist_model%3Aseo'), expect.objectContaining({
+      method: 'PATCH', body: JSON.stringify({ model: '' }),
+    }))
+  })
+
+  it('keeps the saved model through directory errors and only accepts options returned after retry', async () => {
+    const model = { id: 'openai_model', label: '默认模型名称', kind: 'text', editable: true, configured: true, value: 'saved-alias' }
+    const source = {
+      id: 'openai', name: 'OpenAI', group: '模型', mode: 'configured', restart_required: false, fields: [model],
+    }
+    let directoryRequests = 0
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input)
+      if (path.endsWith('/openai/models')) {
+        directoryRequests += 1
+        if (directoryRequests === 1) return json({ status: 'unavailable', reason: 'forbidden', models: [] })
+        if (directoryRequests === 2) return json({ detail: 'private backend detail' }, 404)
+        return json({ status: 'loaded', models: ['another-alias', 'new-alias', 'saved-alias'] })
+      }
+      if (init?.method === 'PATCH' && path.endsWith('/sources/openai')) {
+        return json([{ ...source, fields: [{ ...model, value: 'new-alias' }] }])
+      }
+      return json(path.endsWith('/workspace/sources') ? [source] : [])
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    window.history.replaceState(null, '', '/#/sources')
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '配置 OpenAI' }))
+    let dialog = within(await screen.findByRole('dialog', { name: '配置 OpenAI' }))
+    let picker = dialog.getByRole('combobox', { name: '默认模型名称' })
+    await waitFor(() => expect(picker).toBeVisible())
+    expect(directoryRequests).toBe(0)
+    fireEvent.mouseDown(picker)
+    expect(await dialog.findByRole('status')).toHaveTextContent('服务拒绝读取模型列表（403）')
+    expect(dialog.getByText('saved-alias', { exact: true, selector: '.ant-select-content' })).toBeVisible()
+    expect(dialog.getByRole('button', { name: '保存配置' })).toBeDisabled()
+    fireEvent.mouseDown(picker)
+    expect(directoryRequests).toBe(1)
+    fireEvent.click(dialog.getByRole('button', { name: '重试' }))
+    expect(await dialog.findByRole('status')).toHaveTextContent('工作台的模型列表接口无响应或返回异常')
+    expect(dialog.queryByText('private backend detail')).toBeNull()
+    fireEvent.click(dialog.getByRole('button', { name: '重试' }))
+    const selected = await screen.findByText('saved-alias', { selector: '.ant-select-item-option-content' })
+    expect(selected.closest('.ant-select-item-option')).toHaveClass('ant-select-item-option-selected')
+    expect(selected.closest('.ant-select-item-option')?.querySelector('.anticon-check')).toBeInTheDocument()
+    expect(screen.queryByText('自定义模型…')).toBeNull()
+    expect(dialog.queryByRole('textbox', { name: '自定义模型 ID' })).toBeNull()
+
+    fireEvent.click(dialog.getByRole('button', { name: /取\s*消/ }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '配置 OpenAI' })).toBeNull())
+    fireEvent.click(screen.getByRole('link', { name: '历史会话' }))
+    await screen.findByRole('heading', { name: '历史会话' })
+    fireEvent.click(screen.getByRole('link', { name: '数据源管理' }))
+    fireEvent.click(await screen.findByRole('button', { name: '配置 OpenAI' }))
+    dialog = within(await screen.findByRole('dialog', { name: '配置 OpenAI' }))
+    picker = dialog.getByRole('combobox', { name: '默认模型名称' })
+    fireEvent.mouseDown(picker)
+    await waitFor(() => {
+      expect(screen.getByText('new-alias', { selector: '.ant-select-item-option-content' })).toBeVisible()
+    })
+    expect(directoryRequests).toBe(3)
+
+    const save = dialog.getByRole('button', { name: '保存配置' })
+    fireEvent.change(picker, { target: { value: 'not-in-the-directory' } })
+    await waitFor(() => expect(screen.getByText('没有匹配的模型')).toBeVisible())
+    expect(save).toBeDisabled()
+    fireEvent.change(picker, { target: { value: 'NEW' } })
+    fireEvent.click(await screen.findByText('new-alias', { selector: '.ant-select-item-option-content' }))
+    fireEvent.click(save)
+    expect(directoryRequests).toBe(3)
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/sources/openai'), expect.objectContaining({
+      method: 'PATCH', body: JSON.stringify({ openai_model: 'new-alias' }),
     }))
   })
 
