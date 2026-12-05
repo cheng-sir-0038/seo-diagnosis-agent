@@ -36,7 +36,7 @@
 
 ## 本地启动
 
-需要 Python 3.11+、Node.js 20.19+ 或 22.12+，以及 npm。首次启动将 [.env.example](.env.example) 复制为 `.env.local`，配置 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`，并让 `DATABASE_URL` 中的口令和 `POSTGRES_PASSWORD` 一致。文本模型默认优先选择已填写 Key 的 OpenAI。可用 `AGENT_MODEL_PROVIDER=deepseek` 指定 DeepSeek，用 `OPENAI_MODEL` 或 `DEEPSEEK_MODEL` 设置对应的模型。
+需要 Python 3.11+、Node.js 20.19+ 或 22.12+，以及 npm。首次启动将 [.env.example](.env.example) 复制为 `.env.local`，配置 `OPENAI_API_KEY` 或 `DEEPSEEK_API_KEY`，并让 `DATABASE_URL` 中的口令和 `POSTGRES_PASSWORD` 一致。默认文本模型优先选择已填写 Key 的 OpenAI，也可用 `AGENT_MODEL_PROVIDER=deepseek` 指定 DeepSeek。在「数据源管理」查看后端已加载的 Key，并为各专员选择模型或继承默认设置。保存后重启后端。
 
 ```bash
 docker compose --env-file .env.local up -d --wait db

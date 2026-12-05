@@ -16,27 +16,5 @@ fi
 
 docker compose --env-file .env.local up -d --wait db
 
-WORKSPACE_URL='http://localhost:5173/'
-open_when_ready() {
-  attempts=0
-  while [ "$attempts" -lt 90 ]; do
-    if curl -fsS --max-time 2 "$WORKSPACE_URL" >/dev/null 2>&1 &&
-       curl -sS --max-time 2 http://127.0.0.1:8000/ >/dev/null 2>&1; then
-      open "$WORKSPACE_URL"
-      return
-    fi
-    attempts=$((attempts + 1))
-    sleep 2
-  done
-  printf '服务启动后请在浏览器打开 %s\n' "$WORKSPACE_URL"
-}
-
-if command -v open >/dev/null 2>&1; then
-  open_when_ready &
-  browser_waiter=$!
-  trap 'kill "$browser_waiter" 2>/dev/null || true' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-fi
-
-sh start.sh
+export WORKSPACE_OPEN_BROWSER=1
+exec sh start.sh
