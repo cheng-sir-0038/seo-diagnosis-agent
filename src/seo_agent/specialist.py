@@ -292,9 +292,11 @@ async def build_seo_tools(context: ToolContext) -> ToolRegistry:
 
 def prepare_seo_route(turn: RoutingTurn) -> str | None:
     """Retain or select the exact user-supplied page for page-bound work."""
-    target, question = select_page(
-        turn.state.get("target_url"), turn.candidates, turn.invalid_target, turn.decision,
-    )
+    current = turn.state.get("target_url")
+    if not current and not turn.invalid_target and len(turn.candidates) == 1 and turn.decision.target_index is None:
+        target, question = turn.candidates[0], None
+    else:
+        target, question = select_page(current, turn.candidates, turn.invalid_target, turn.decision)
     turn.state["target_url"] = target
     turn.state["awaiting_page"] = bool(question)
     return question
@@ -329,6 +331,8 @@ SEO_SPECIALIST = SpecialistDefinition(
     routing_prompt=(
         "处理网站、搜索、关键词、内容草稿和 GEO。页面操作和按域名查排名需要页面；"
         "单独研究主题词、搜索结果或解释 SEO 概念不要求网址。单纯查网页 Title 也走这里。"
+        "为某个页面拟定搜索结果里的标题或描述草稿属于页面操作，设 needs_page=true。"
+        "有明确的目标链接就选择对应的 target_index；当前也没有目标时，才追问页面链接。"
     ),
     tools=build_seo_tools, execute=execute_workspace_seo, prepare=prepare_seo_route,
     no_target_note="指定网页后会载入该页可用的检查工具。",

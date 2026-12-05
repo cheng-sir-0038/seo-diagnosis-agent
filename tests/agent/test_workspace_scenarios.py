@@ -1564,6 +1564,28 @@ def test_course_editor_keeps_external_text_in_the_evidence_message():
 
 
 @pytest.mark.asyncio
+async def test_seo_uses_sole_user_page_when_route_omits_selector(workspace):
+    workspace.models.decisions.append({"route": "seo", "needs_page": False})
+    workspace.models.check_page()
+    async with workspace.serve() as api:
+        _receipt, events = await ask(api, f"我想改 {GUIDE} 在搜索结果里显示的标题和描述，先给一版建议草稿。")
+    assert events[-1]["type"] == "run.completed"
+    assert not payloads(events, "run.waiting_for_input")
+    assert [p["agent"] for p in payloads(events, "agent.dispatched")] == ["seo"]
+    assert workspace.fetched == [GUIDE]
+
+
+@pytest.mark.asyncio
+async def test_seo_asks_for_target_when_multiple_user_pages_have_no_selector(workspace):
+    workspace.models.decisions.append({"route": "seo", "needs_page": True})
+    async with workspace.serve() as api:
+        _receipt, events = await ask(api, f"帮我改 {GUIDE} 和 {OTHER} 里那个页面的标题。")
+    assert events[-1]["type"] == "run.waiting_for_input"
+    assert not payloads(events, "agent.dispatched")
+    assert not workspace.fetched
+
+
+@pytest.mark.asyncio
 async def test_missing_page_waits_and_resumes_the_same_run_after_restart(workspace):
     models = workspace.models
     models.decisions.append(("seo", None))

@@ -77,6 +77,9 @@ TRAVEL_SPECIALIST = SpecialistDefinition(
     profile=SpecialistProfile("商旅行程", "travel", "lavender", "travel"),
     routing_prompt=TRAVEL_SKILL.prompt_fragment + (
         "\n选择 travel 后填写 travel 字段，不需要网页。"
+        "\n用户在出差场景明确要先查目的地天气，且已给出目的城市，直接选择 travel。"
+        "出发地或准确日期未确定也仍选 travel，不选 clarify。"
+        "在 travel.request 中保留已知的目的城市和明确日期，未知条件留空，不猜出发地或日期。"
         "报价只能摘自最后一条用户消息。"
     ) + TRAVEL_INTAKE_PROMPT,
     tools=build_travel_tools,
