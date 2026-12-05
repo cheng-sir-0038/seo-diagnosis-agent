@@ -61,7 +61,9 @@ class SpecialistExecution:
     async def dialog(self) -> list[dict[str, str]]:
         """Reuse this specialist's previous dialogue or the current resumed turn."""
         current = run_dialog(self.run)
-        if self.run.dispatch_state.get("active_agent"):
+        saved = self.run.dispatch_state
+        target = saved.get("target_url")
+        if saved.get("active_agent") or saved.get("previous_target_url", target) != target:
             return current
         return [*await previous_dialog(self.run, self.definition.id, self.load_dialog), *current]
 

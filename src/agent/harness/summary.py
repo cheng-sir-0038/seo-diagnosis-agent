@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -99,34 +100,101 @@ def compact_model_context(
 ) -> list[dict[str, Any]]:
     if len(messages) <= message_limit and _message_characters(messages) <= character_limit:
         return [dict(message) for message in messages]
+
     model = (
         summary if isinstance(summary, SurvivalSummary) else SurvivalSummary.model_validate(summary)
     )
-    system = next((dict(item) for item in messages if item.get("role") == "system"), None)
+    prefix = [item for item in messages if item.get("role") == "system"]
     latest_user = max(
         (index for index, item in enumerate(messages) if item.get("role") == "user"),
-        default=max(0, len(messages) - message_limit + 2),
+        default=-1,
     )
-    current_turn = [dict(item) for item in messages[latest_user:]]
-    compacted: list[dict[str, Any]] = []
-    if system is not None:
-        compacted.append(system)
-    compacted.append({"role": "system", "content": model.as_prompt()})
-    for message in current_turn:
-        next_message = dict(message)
-        if next_message.get("role") == "tool":
-            next_message["content"] = json.dumps(
-                {
-                    "compacted": True,
-                    "message": (
-                        "完整工具结果已保存在持久化 Checkpoint，"
-                        "请依据 Survival Summary 中的已确认事实继续。"
-                    ),
-                },
-                ensure_ascii=False,
-            )
-        compacted.append(next_message)
-    return _fit_character_budget(compacted, character_limit)
+    first_user = latest_user
+    while first_user > 0 and messages[first_user - 1].get("role") == "user":
+        first_user -= 1
+    kept = {
+        index: [messages[index]] for index in range(max(0, first_user), latest_user + 1)
+    }
+    required = prefix + messages[max(0, first_user):latest_user + 1]
+    remaining_messages = message_limit - len(required)
+    remaining_characters = character_limit - _message_characters(required)
+    recap = {"role": "assistant", "content": model.as_prompt()}
+    recap_size = _message_characters([recap])
+    if remaining_messages > 0 and recap_size <= remaining_characters // 3:
+        prefix.append(recap)
+        remaining_messages -= 1
+        remaining_characters -= recap_size
+
+    # Prefer current results and earlier user constraints to older assistant prose.
+    groups = sorted(
+        _dialog_groups(messages),
+        key=lambda pair: (pair[0] > latest_user, pair[1][0].get("role") == "user", pair[0]),
+        reverse=True,
+    )
+    for index, group in groups:
+        if index in kept or len(group) > remaining_messages:
+            continue
+        size = _message_characters(group)
+        if (
+            size > remaining_characters and len(group) > 1
+            and _message_characters(group[:1]) < remaining_characters
+        ):
+            group = [group[0], *(_compact_tool_reply(reply) for reply in group[1:])]
+            size = _message_characters(group)
+        if size <= remaining_characters:
+            kept[index] = group
+            remaining_messages -= len(group)
+            remaining_characters -= size
+    for index in sorted(kept):
+        prefix.extend(kept[index])
+    return [dict(item) for item in prefix]
+
+
+def _dialog_groups(
+    messages: list[dict[str, Any]],
+) -> Iterator[tuple[int, list[dict[str, Any]]]]:
+    """A tool call and all its replies must travel together in the model input."""
+    for index, message in enumerate(messages):
+        if message.get("role") in {"system", "tool"}:
+            continue
+        calls = message.get("tool_calls")
+        if not calls:
+            yield index, [message]
+            continue
+        end = index + 1
+        while end < len(messages) and messages[end].get("role") == "tool":
+            end += 1
+        replies = messages[index + 1:end]
+        call_ids = {call.get("id") for call in calls}
+        if (
+            None not in call_ids
+            and len(replies) == len(calls) == len(call_ids)
+            and {reply.get("tool_call_id") for reply in replies} == call_ids
+        ):
+            yield index, messages[index:end]
+
+
+def _compact_tool_reply(message: dict[str, Any]) -> dict[str, Any]:
+    try:
+        result = json.loads(message.get("content") or "")
+    except (ValueError, TypeError):
+        return message
+    return {
+        **message,
+        "content": json.dumps(
+            _shorten_tool_text(result), ensure_ascii=False, separators=(",", ":"),
+        ),
+    }
+
+
+def _shorten_tool_text(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _shorten_tool_text(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_shorten_tool_text(item) for item in value]
+    if isinstance(value, str) and len(value) > 512 and not value.startswith(("http://", "https://")):
+        return value[:512] + "…（完整原文见工具回执）"
+    return value
 
 
 def _event_parts(raw: Any) -> tuple[str, dict[str, Any]]:
@@ -203,25 +271,3 @@ def _next_action(stage: str) -> str:
 
 def _message_characters(messages: list[dict[str, Any]]) -> int:
     return sum(len(json.dumps(item, ensure_ascii=False, default=str)) for item in messages)
-
-
-def _fit_character_budget(
-    messages: list[dict[str, Any]],
-    character_limit: int,
-) -> list[dict[str, Any]]:
-    if _message_characters(messages) <= character_limit:
-        return messages
-    fitted = [dict(item) for item in messages]
-    # Preserve roles, tool-call relationships and the newest user intent. Only
-    # textual content is shortened; full content remains durable in the checkpoint.
-    for message in fitted:
-        content = message.get("content")
-        if not isinstance(content, str) or len(content) <= 500:
-            continue
-        message["content"] = content[:500] + "…[已压缩，完整内容见 Checkpoint]"
-        if _message_characters(fitted) <= character_limit:
-            return fitted
-    while len(fitted) > 3 and _message_characters(fitted) > character_limit:
-        # Keep the first system message, Survival Summary and newest turn.
-        fitted.pop(2)
-    return fitted

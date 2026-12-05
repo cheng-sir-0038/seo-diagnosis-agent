@@ -12,8 +12,13 @@ from src.agent.providers.base import ToolCall
 from src.agent.runtime.executor import AgentExecutor
 from src.agent.tools.registry import ToolRegistry
 from src.agent.workspace.registry import (
-    PublicInstruction, PublicSkill, RoutingTurn, SpecialistContextUnavailable, SpecialistDefinition,
-    SpecialistProfile, ToolContext,
+    PublicInstruction,
+    PublicSkill,
+    RoutingTurn,
+    SpecialistContextUnavailable,
+    SpecialistDefinition,
+    SpecialistProfile,
+    ToolContext,
 )
 from src.agent.workspace.routing import select_page
 from src.observability.instrumentation import observed_operation
@@ -55,15 +60,22 @@ async def run_seo_specialist(
     )
     if not saved.get("active_agent"):
         if rule:
-            page = await executor.required_tool(
-                run, ToolCall("handoff_course_page", "seo_page_metadata", {"url": target}),
+            page_call = ToolCall("handoff_course_page", "seo_page_metadata", {"url": target})
+            page = await executor.required_tool(run, page_call)
+            requests = saved.get("course_review_requests")
+            if requests is None:
+                requests = [m["content"] for m in run.messages if m["role"] == "user"]
+                start = next((
+                    index for index in range(len(requests) - 1, -1, -1)
+                    if requests[index][:2000] == saved.get("intent")
+                ), max(0, len(requests) - 1))
+                requests = requests[start:]
+            evidence_refs = {"page": page_call.id}
+            if call_id := saved.get("public_rule_call_id"):
+                evidence_refs["public_rule"] = call_id
+            prompt, dialog = course_editor_input(
+                target, rule, page, user_requests=requests, evidence_refs=evidence_refs,
             )
-            requests = [message["content"] for message in run.messages if message["role"] == "user"]
-            start = next((
-                index for index in range(len(requests) - 1, -1, -1)
-                if requests[index][:2000] == saved.get("intent")
-            ), max(0, len(requests) - 1))
-            prompt, dialog = course_editor_input(target, rule, page, user_requests=requests[start:])
         run.messages = [{"role": "system", "content": prompt}, *dialog]
         saved["active_agent"] = "seo"
         await executor.checkpoint(run, stage="seo_ready")

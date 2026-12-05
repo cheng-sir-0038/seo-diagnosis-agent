@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import json
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from hmac import compare_digest
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -15,7 +15,15 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.agent.harness.persistence import StoreRunPersistence
-from src.agent.models import AgentEvent, AgentRun, HumanInputAnswer, HumanInputState, RunStatus
+from src.agent.harness.store import PendingTaskConflictError
+from src.agent.models import (
+    CONTINUE_PENDING_TASKS,
+    AgentEvent,
+    AgentRun,
+    HumanInputAnswer,
+    HumanInputState,
+    RunStatus,
+)
 from src.agent.observability import EXECUTOR_WORKFLOW, AgentRunObserver
 from src.agent.providers.base import ModelProvider
 from src.agent.providers.errors import ModelConfigurationError
@@ -53,6 +61,7 @@ from src.followup_agent.workflow import (
 )
 from src.observability.runtime import observability_client, observability_database
 from src.seo_agent.runtime import (
+    build_structured_model,
     seo_agent_system_service,
     seo_chat_harness_store,
     seo_chat_recovery_service,
@@ -60,6 +69,7 @@ from src.seo_agent.runtime import (
 )
 from src.seo_agent.specialist import SEO_ID, build_seo_system_prompt
 from src.seo_agent.workflows import cloudflare_images
+from src.seo_agent.workflows.structured_model import StructuredModelRunner
 
 site_chat_router = APIRouter(prefix="/seo-agent/chat", tags=["SEO Agent Chat"])
 router = APIRouter(prefix="/chat", tags=["Conversations"])
@@ -128,12 +138,22 @@ def build_conversation_model() -> ModelProvider:
 
 
 def _run_text_model(site_id: str | None, state: dict) -> ModelProvider | None:
-    """Use a provider for supervision and model-backed specialists only."""
+    """Pick the initial provider for a new Run or rebuild it for standalone recovery."""
     if site_id is None and not state.get("question"):
         definition = workspace_specialists.find(state.get("route"))
         if definition is not None and not definition.requires_text_model:
             return None
+    reference = state.get("text_model_ref")
+    if reference is not None:
+        return build_text_provider(settings, reference=reference)
     return build_conversation_model()
+
+
+def _specialist_reference(specialist_id: str) -> str | None:
+    reference = settings.agent_model_overrides.get(specialist_id)
+    if reference is not None and not settings.safe_model_id(reference.partition("/")[2]):
+        return ""  # Mark invalid without persisting the supplied value or falling back.
+    return reference
 
 
 def _durable_enabled() -> bool:
@@ -205,25 +225,42 @@ async def _execute(
         await executor.run(run)
     else:
         team = WorkspaceTeam(
-            executor, workspace_specialists, _workspace_resources(),
+            executor, workspace_specialists,
+            _workspace_resources(run.dispatch_state.get("text_model_ref")),
             seo_chat_harness_store.completed_dialog,
             seo_chat_harness_store.completed_tool_data if _durable_enabled() else None,
+            bind_model=_bind_specialist_model,
         )
         await executor.run(run, workflow=team.execute)
 
 
-def _workspace_resources() -> WorkspaceResources:
+def _scoped_planner(reference: str | None) -> StructuredModelRunner:
+    planner = structured_model_automation.model_runner
+    if reference is None:
+        return planner
+    config = settings
+    return planner.with_model_factory(lambda: build_structured_model(reference=reference, config=config))
+
+
+def _bind_specialist_model(reference: str) -> tuple[Callable[[], ModelProvider], StructuredModelRunner]:
+    config = settings
+    return lambda: build_text_provider(config, reference=reference), _scoped_planner(reference)
+
+
+def _workspace_resources(reference: str | None = None) -> WorkspaceResources:
     return WorkspaceResources(
         settings=settings, database=seo_chat_harness_store.database,
-        facade=facade, cache=cache_manager, planner=structured_model_automation.model_runner,
+        facade=facade, cache=cache_manager, planner=_scoped_planner(reference),
         observability=observability_client if observability_database.started else None,
         find_site=seo_agent_system_service.find_site_by_host if _durable_enabled() else None,
     )
 
 
-async def _site_seo_tools(site: dict[str, Any], messages: list[str]) -> ToolRegistry:
+async def _site_seo_tools(
+    site: dict[str, Any], messages: list[str], reference: str | None,
+) -> ToolRegistry:
     return await workspace_specialists.get(SEO_ID).tools(ToolContext(
-        _workspace_resources(), site=site, user_messages=tuple(messages),
+        _workspace_resources(reference), site=site, user_messages=tuple(messages),
     ))
 
 
@@ -252,12 +289,16 @@ async def list_workspace_tools(
 
 async def _schedule_restored_run(run: AgentRun) -> None:
     """Restore dependencies without silently sending a saved conversation to another provider."""
-    if run.site_id is None and "document_owner" not in run.dispatch_state:
-        workspace_specialists.check_saved_route(run.dispatch_state)
-    provider = _run_text_model(run.site_id, run.dispatch_state)
-    original_provider = run.dispatch_state.get("text_model_provider", run.model_provider)
+    state = run.dispatch_state
+    team_run = run.site_id is None and "document_owner" not in state
+    pinned = "text_model_ref" in state
+    if team_run:
+        workspace_specialists.check_saved_route(state)
+    # A resumed graph can deliver evidence or accept an answer before any model call.
+    provider = None if team_run and pinned else _run_text_model(run.site_id, state)
+    original_provider = state.get("text_model_provider", run.model_provider)
     if (
-        provider is not None and original_provider in {"openai", "deepseek"}
+        not pinned and provider is not None and original_provider in {"openai", "deepseek"}
         and original_provider != provider.provider_name
     ):
         raise ModelConfigurationError(
@@ -272,7 +313,7 @@ async def _schedule_restored_run(run: AgentRun) -> None:
     site = await seo_agent_system_service.get_site(run.site_id)
     registry = await _site_seo_tools(site, [
         str(message.get("content", "")) for message in run.messages if message.get("role") == "user"
-    ])
+    ], run.dispatch_state.get("text_model_ref"))
     if not registry.schemas():
         raise RuntimeError("恢复运行没有真实 SEO 数据工具可用")
     run.task = asyncio.create_task(
@@ -297,7 +338,8 @@ async def create_site_run(body: CreateSiteRunRequest) -> ConversationRunResponse
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if str(site.get("status") or "ACTIVE") != "ACTIVE":
         raise HTTPException(status_code=409, detail="站点当前不可用于 SEO Agent 调查")
-    registry = await _site_seo_tools(site, [m.content for m in body.messages if m.role == "user"])
+    reference = _specialist_reference(SEO_ID)
+    registry = await _site_seo_tools(site, [m.content for m in body.messages if m.role == "user"], reference)
     if not registry.schemas():
         raise HTTPException(
             status_code=503,
@@ -309,6 +351,7 @@ async def create_site_run(body: CreateSiteRunRequest) -> ConversationRunResponse
     return await _start_run(
         body, site_id=body.site_id, registry=registry,
         system_prompt=build_seo_system_prompt(site, registry.schemas()),
+        dispatch_state={"text_model_ref": reference} if reference is not None else None,
     )
 
 
@@ -341,6 +384,17 @@ async def create_run(
         previous = await seo_chat_harness_store.latest_dispatch_state(
             body.conversation_id, include_dialog=False,
         )
+    remaining_requests = []
+    pending_source_run_id = None
+    if latest.strip() == CONTINUE_PENDING_TASKS:
+        pending = previous.get("remaining_requests") or []
+        if not pending:
+            raise HTTPException(409, "当前会话没有待继续的其他任务。")
+        latest, *remaining_requests = pending
+        pending_source_run_id = previous["source_run_id"]
+        body = body.model_copy(update={"messages": [ConversationMessage(
+            role="user", content=latest,
+        )]})
     state = conversation_context(previous, workspace_specialists)
     if explicit_followup(latest):
         state = {
@@ -351,6 +405,10 @@ async def create_run(
         body = body.model_copy(update={"messages": [ConversationMessage(
             role="user", content=SAFE_INTENT,
         )]})
+    if remaining_requests:
+        state["remaining_requests"] = remaining_requests
+    if pending_source_run_id:
+        state["pending_source_run_id"] = pending_source_run_id
     key = secrets.token_urlsafe(32) if _durable_enabled() else None
     if key:
         state["followup_key_hash"] = access_hash(key)
@@ -373,6 +431,14 @@ async def _start_run(
         raise HTTPException(status_code=503, detail=str(exc)) from None
     if provider is not None:
         dispatch_state["text_model_provider"] = provider.provider_name
+        if provider.provider_name in {"openai", "deepseek"} and settings.safe_model_id(provider.model_name):
+            dispatch_state["text_model_ref"] = f"{provider.provider_name}/{provider.model_name}"
+        if site_id is None and document_context is None:
+            dispatch_state["specialist_model_refs"] = {
+                definition.id: reference for definition in workspace_specialists
+                if definition.requires_text_model
+                and (reference := _specialist_reference(definition.id)) is not None
+            }
     user_turn = body.messages[-1:] if site_id is None else body.messages
     messages = [
         {"role": "system", "content": system_prompt},
@@ -384,17 +450,20 @@ async def _start_run(
             (m.content for m in reversed(body.messages) if m.role == "user"),
             body.messages[-1].content,
         )
-        created = await seo_chat_harness_store.create_task_run(
-            site_id=site_id, conversation_id=body.conversation_id, title=intent[:120],
-            user_intent=intent, messages=messages, model_provider=None, model_name=None,
-            dispatch_state=dispatch_state,
-            prompt_version=(
-                DOCUMENT_PROMPT_VERSION if document_context
-                else "seo-chat-v1" if site_id else "workspace-v1"
-            ),
-            prompt_hash=hashlib.sha256(system_prompt.encode()).hexdigest(),
-            available_tools=registry.names() if registry is not None else [],
-        )
+        try:
+            created = await seo_chat_harness_store.create_task_run(
+                site_id=site_id, conversation_id=body.conversation_id, title=intent[:120],
+                user_intent=intent, messages=messages, model_provider=None, model_name=None,
+                dispatch_state=dispatch_state,
+                prompt_version=(
+                    DOCUMENT_PROMPT_VERSION if document_context
+                    else "seo-chat-v1" if site_id else "workspace-v1"
+                ),
+                prompt_hash=hashlib.sha256(system_prompt.encode()).hexdigest(),
+                available_tools=registry.names() if registry is not None else [],
+            )
+        except PendingTaskConflictError as exc:
+            raise HTTPException(409, str(exc)) from None
     run = run_manager.create_run(
         messages, run_id=created.run_id if created else None,
         task_id=created.task_id if created else None,
@@ -540,6 +609,7 @@ async def get_run(run_id: str, workspace_key: OptionalWorkspaceKey = None) -> di
     return {
         "id": run.id,
         "status": run.status.value,
+        "can_resume": False,
         "current_stage": run.events[-1].type if run.events else "created",
         "model_provider": run.model_provider,
         "model_name": run.model_name,

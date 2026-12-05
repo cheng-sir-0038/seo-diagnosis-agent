@@ -160,21 +160,23 @@ async def test_followup_loads_recent_server_dialog_without_tool_traffic(pg_url: 
         run = await store.restore_run(created.run_id, mark_recovering=False)
         run.messages = [
             {"role": "system", "content": "系统提示"},
-            {"role": "user", "content": "超出最近四条的问题"},
-            {"role": "assistant", "content": "超出最近四条的答复"},
-            {"role": "user", "content": "查标题"},
-            {"role": "assistant", "content": "已核对标题"},
-            {"role": "user", "content": "看看描述"},
+            {"role": "user", "content": "为了给专员提供证据而合成的消息"},
             {"role": "assistant", "content": "过程文本", "tool_calls": [{"id": "step"}]},
             {"role": "tool", "content": "原始工具响应", "tool_call_id": "step"},
-            {"role": "assistant", "content": "稿" * 2010},
         ]
+        for kind, payload in [
+            ("message.completed", {"content": "已核对标题"}),
+            ("tool.completed", {"tool_call_id": "step", "result": {"data": "原始工具响应"}}),
+            ("input.submitted", {"request_id": "details", "answer": "看看描述"}),
+            ("message.completed", {"content": "稿" * 2010}),
+        ]:
+            await store.persist_event(run, run.emit(kind, payload))
         run.status = RunStatus.COMPLETED
         await checkpoint(store, run, "completed")
         await store.finalize_run(run)
 
         dialog = [
-            {"role": "user", "content": "查标题"},
+            {"role": "user", "content": "核对课程页"},
             {"role": "assistant", "content": "已核对标题"},
             {"role": "user", "content": "看看描述"},
             {"role": "assistant", "content": "稿" * 2000},

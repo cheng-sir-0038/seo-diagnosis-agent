@@ -48,6 +48,9 @@ class RouteDecision(BaseModel):
     needs_page: bool = Field(description="需要指定页面或站点才可执行时为 true")
     target_index: int | None = Field(default=None, ge=1, description="候选页面从 1 开始的序号")
     question: str | None = Field(default=None, max_length=300, description="意图不清时的追问")
+    remaining_requests: list[str] = Field(
+        default_factory=list, max_length=3, description="暂未分派的独立任务，逐字摘录用户原话",
+    )
 
 
 @dataclass(frozen=True)

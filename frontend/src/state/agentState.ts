@@ -21,6 +21,11 @@ const stageLabels: Record<string, string> = {
   summarizing_budget: '正在基于现有证据总结',
 }
 
+const partialCompletionLabels: Record<string, string> = {
+  output_truncated: '回复未完整生成',
+  remaining_tasks: '还有待处理事项',
+}
+
 const isSpecialistRun = (value: unknown): value is SpecialistRun =>
   !!value && typeof value === 'object'
     && 'id' in value && typeof value.id === 'string' && 'agent' in value && isSpecialist(value.agent)
@@ -188,19 +193,21 @@ export function reduceAgentEvent(state: RunState, event: AgentEvent): RunState {
     }
     case 'run.completed': {
       const partial = event.payload.partial === true
+      const completionMode = String(event.payload.completion_mode ?? 'normal')
       return {
         ...base,
         status: 'completed',
         error: undefined,
         humanInput: undefined,
-        stage: partial ? '已基于现有证据完成' : '已完成',
+        stage: partial ? (partialCompletionLabels[completionMode] ?? '已基于现有证据完成') : '已完成',
         partial,
-        completionMode: String(event.payload.completion_mode ?? 'normal'),
+        completionMode,
       }
     }
     case 'run.failed':
       return {
         ...base, status: 'failed', humanInput: undefined, stage: '执行失败',
+        assistantText: event.payload.failure_reason === 'model_output_blocked' ? '' : base.assistantText,
         agentRuns: stopOpenSpecialists(base.agentRuns),
         tools: stopOpenTools(state.tools),
         error: String(event.payload.message ?? 'Agent 执行失败'),

@@ -23,6 +23,9 @@ class RunStatus(StrEnum):
 
 
 STREAM_END_EVENTS = {"run.completed", "run.failed", "run.cancelled", "run.waiting_for_input"}
+TOOL_BUDGET_EXHAUSTED = "tool_budget_exhausted"
+MODEL_OUTPUT_BLOCKED = "model_output_blocked"
+CONTINUE_PENDING_TASKS = "继续未处理任务"
 
 
 class HumanInputRequest(BaseModel):
@@ -49,6 +52,7 @@ class HumanInputState(HumanInputRequest):
     tool_name: str
     tool_arguments: dict[str, Any]
     tool_result: dict[str, Any]
+    tool_call_id: str | None = None
     answer: str | None = None
     action: Literal["answer", "use_available"] = "answer"
 

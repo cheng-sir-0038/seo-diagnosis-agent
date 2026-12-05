@@ -14,6 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.agent.harness.summary import build_survival_summary
 from src.agent.models import (
+    MODEL_OUTPUT_BLOCKED,
+    TOOL_BUDGET_EXHAUSTED,
     AgentEvent,
     AgentRun,
     HumanInputAnswer,
@@ -30,6 +32,8 @@ from src.seo_agent.db.models import (
     SiteRow,
     WorkflowThreadRow,
 )
+
+_RECENT_DIALOG_RUNS = 8
 
 
 def _now() -> str:
@@ -49,6 +53,10 @@ class CreatedAgentTaskRun:
     task_id: str
     thread_id: str
     run_id: str
+
+
+class PendingTaskConflictError(ValueError):
+    pass
 
 
 class AgentChatHarnessStore:
@@ -107,6 +115,22 @@ class AgentChatHarnessStore:
             ).one()
             if thread.site_id != site_id or thread.workflow_type != workflow_type:
                 raise ValueError("此会话编号已用于其他业务范围")
+            if source_run_id := (dispatch_state or {}).get("pending_source_run_id"):
+                existing = await session.scalar(
+                    select(AgentRunRow.id)
+                    .join(AgentRunCheckpointRow)
+                    .where(
+                        AgentRunRow.workflow_thread_id == thread.id,
+                        AgentRunRow.status.not_in(("FAILED", "CANCELLED")),
+                        AgentRunCheckpointRow.checkpoint_no == 1,
+                        cast(AgentRunCheckpointRow.dispatch_state_json, JSONB)[
+                            "pending_source_run_id"
+                        ].astext == source_run_id,
+                    )
+                    .limit(1)
+                )
+                if existing:
+                    raise PendingTaskConflictError("这项任务已经开始，请继续会话中已有的任务。")
             thread.status = "ACTIVE"
             thread.current_stage = "created"
             thread.completed_at = None
@@ -282,7 +306,10 @@ class AgentChatHarnessStore:
             saved, task, thread_key = await _run_records(session, run_id, lock=True)
             if saved.status not in {"FAILED", "RECOVERY_BLOCKED"}:
                 raise ValueError("只有失败或恢复受阻的运行可以重试")
-            run = _restore_run(await _run_detail(session, saved, task, thread_key))
+            detail = await _run_detail(session, saved, task, thread_key)
+            if not detail["can_resume"]:
+                raise ValueError(saved.error_message or "此运行没有可恢复的检查点")
+            run = _restore_run(detail)
             _begin_recovery(saved, task, run)
             return run
 
@@ -389,25 +416,24 @@ class AgentChatHarnessStore:
         async with self.database.orm_session() as session:
             if workspace_conversation_ids is not None:
                 run_id = AgentRuntimeTaskRow.current_run_id
-                checkpoint_exists = select(AgentRunCheckpointRow.id).where(
+                checkpoint_stage = select(AgentRunCheckpointRow.stage).where(
                     AgentRunCheckpointRow.agent_run_id == run_id,
-                ).exists()
+                ).order_by(AgentRunCheckpointRow.checkpoint_no.desc()).limit(1).scalar_subquery()
                 completion = select(AgentRunEventRow.payload_json).where(
                     AgentRunEventRow.agent_run_id == run_id,
                     AgentRunEventRow.event_type == "run.completed",
                 ).order_by(AgentRunEventRow.sequence.desc()).limit(1).scalar_subquery()
                 rows = await session.execute(
-                    query.add_columns(checkpoint_exists, completion).limit(max(1, min(limit, 500)))
+                    query.add_columns(checkpoint_stage, completion).limit(max(1, min(limit, 500)))
                 )
                 return [
                     {
                         **_decode_task(task, thread_key),
-                        "can_resume": has_checkpoint
-                        and task.status in {"FAILED", "RECOVERY_BLOCKED"},
+                        "can_resume": _can_resume(task.status, stage, task.error_message),
                         "partial": task.status == "COMPLETED"
                         and _json(completed_payload, {}).get("partial") is True,
                     }
-                    for task, thread_key, has_checkpoint, completed_payload in rows
+                    for task, thread_key, stage, completed_payload in rows
                 ]
             rows = await session.execute(query.limit(max(1, min(limit, 500))))
             return [_decode_task(*row) for row in rows]
@@ -419,12 +445,13 @@ class AgentChatHarnessStore:
             checkpoint = await _completed_conversation_checkpoint(session, conversation_id)
             if checkpoint is None:
                 return {}
-            checkpoint_id, run_id, dispatch_state_json = checkpoint
-            state = _json(dispatch_state_json, {})
+            state = _json(checkpoint.dispatch_state_json, {})
             if state.get("active_agent"):
-                state["source_run_id"] = run_id
+                state["source_run_id"] = checkpoint.agent_run_id
                 if include_dialog:
-                    state["server_dialog"] = await _checkpoint_dialog(session, checkpoint_id)
+                    state["server_dialog"] = await _completed_dialog(
+                        session, conversation_id, checkpoint,
+                    )
             return state
 
     async def completed_dialog(
@@ -437,10 +464,9 @@ class AgentChatHarnessStore:
             checkpoint = await _completed_conversation_checkpoint(session, conversation_id, run_id)
             if checkpoint is None:
                 return []
-            checkpoint_id, _, dispatch_state_json = checkpoint
-            if _json(dispatch_state_json, {}).get("active_agent") != agent:
+            if _json(checkpoint.dispatch_state_json, {}).get("active_agent") != agent:
                 return []
-            return await _checkpoint_dialog(session, checkpoint_id)
+            return await _completed_dialog(session, conversation_id, checkpoint)
 
     async def completed_tool_data(
         self, conversation_id: str, names: tuple[str, ...],
@@ -626,7 +652,7 @@ async def _completed_conversation_checkpoint(
     session: AsyncSession,
     conversation_id: str,
     run_id: str | None = None,
-) -> Row[tuple[str, str, str]] | None:
+) -> Row[tuple[str, str]] | None:
     run = (
         select(AgentRunRow.id)
         .join(WorkflowThreadRow, AgentRunRow.workflow_thread_id == WorkflowThreadRow.id)
@@ -644,7 +670,6 @@ async def _completed_conversation_checkpoint(
         run = run.where(AgentRunRow.id == run_id)
     query = (
         select(
-            AgentRunCheckpointRow.id,
             AgentRunCheckpointRow.agent_run_id,
             AgentRunCheckpointRow.dispatch_state_json,
         )
@@ -655,28 +680,70 @@ async def _completed_conversation_checkpoint(
     return (await session.execute(query)).one_or_none()
 
 
-async def _checkpoint_dialog(session: AsyncSession, checkpoint_id: str) -> list[dict[str, str]]:
-    messages = await session.scalar(
-        select(AgentRunCheckpointRow.messages_json).where(AgentRunCheckpointRow.id == checkpoint_id)
+async def _completed_dialog(
+    session: AsyncSession, conversation_id: str, checkpoint: Row[tuple[str, str]],
+) -> list[dict[str, str]]:
+    state = _json(checkpoint.dispatch_state_json, {})
+    agent, target = state.get("active_agent"), state.get("target_url")
+    origin = state.get("dialog_origin_run_id")
+    run_ids = [checkpoint.agent_run_id]
+    for _ in range(_RECENT_DIALOG_RUNS - 1):
+        previous = state.get("previous_run_id")
+        if not previous or previous in run_ids or state.get("previous_agent") != agent:
+            break
+        older = await _completed_conversation_checkpoint(session, conversation_id, previous)
+        if older is None:
+            break
+        state = _json(older.dispatch_state_json, {})
+        if state.get("active_agent") != agent or state.get("target_url") != target:
+            break
+        run_ids.append(previous)
+
+    if origin and origin not in run_ids:
+        first = await _completed_conversation_checkpoint(session, conversation_id, origin)
+        if first is not None:
+            state = _json(first.dispatch_state_json, {})
+            if state.get("active_agent") == agent and state.get("target_url") == target:
+                run_ids.append(origin)
+
+    intents = dict((await session.execute(
+        select(AgentRuntimeTaskRow.current_run_id, AgentRuntimeTaskRow.user_intent)
+        .where(AgentRuntimeTaskRow.current_run_id.in_(run_ids))
+    )).all())
+    by_run = {
+        run_id: [{"role": "user", "content": intents[run_id]}] if intents.get(run_id) else []
+        for run_id in run_ids
+    }
+    # Model checkpoints can include synthetic user messages from a specialist handoff.
+    events = await session.execute(
+        select(
+            AgentRunEventRow.agent_run_id,
+            AgentRunEventRow.event_type,
+            AgentRunEventRow.payload_json,
+        )
+        .where(
+            AgentRunEventRow.agent_run_id.in_(run_ids),
+            AgentRunEventRow.event_type.in_(("input.submitted", "message.completed")),
+        )
+        .order_by(AgentRunEventRow.agent_run_id, AgentRunEventRow.sequence)
     )
-    return _recent_dialog(_json(messages, []))
+    for run_id, event_type, raw in events:
+        payload = _json(raw, {})
+        if event_type == "input.submitted":
+            role, content = "user", payload.get("answer")
+        else:
+            role, content = "assistant", (payload.get("content") or "")[:2000]
+        if content:
+            by_run[run_id].append({"role": role, "content": content})
+    return [message for run_id in reversed(run_ids) for message in by_run[run_id]]
 
 
-def _recent_dialog(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
-    dialog = []
-    for message in reversed(messages):
-        role, content = message.get("role"), message.get("content")
-        if (
-            role in {"user", "assistant"}
-            and not message.get("tool_calls")
-            and not message.get("tool_call_id")
-            and isinstance(content, str)
-            and content.strip()
-        ):
-            dialog.append({"role": role, "content": content[:2000]})
-            if len(dialog) == 4:
-                break
-    return list(reversed(dialog))
+def _can_resume(status: str, stage: str | None, error: str | None) -> bool:
+    return (
+        status in {"FAILED", "RECOVERY_BLOCKED"} and stage is not None
+        and stage not in {TOOL_BUDGET_EXHAUSTED, MODEL_OUTPUT_BLOCKED}
+        and error != "超过最大工具调用次数"
+    )
 
 
 async def _run_detail(
@@ -702,6 +769,9 @@ async def _run_detail(
         "site_id": task.site_id,
         "conversation_id": task.conversation_id,
         "task_status": task.status,
+        "can_resume": _can_resume(
+            saved.status, checkpoint.stage if checkpoint else None, saved.error_message,
+        ),
         "thread_id": thread_key,
         "token_usage": _json(saved.token_usage_json, {}),
         "events": [

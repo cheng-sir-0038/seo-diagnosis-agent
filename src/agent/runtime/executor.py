@@ -5,8 +5,8 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
@@ -14,7 +14,16 @@ from typing import Any
 from src.agent.content_sanitizer import sanitize_assistant_content
 from src.agent.harness.protocols import AgentRunPersistence
 from src.agent.harness.summary import compact_model_context
-from src.agent.models import AgentEvent, AgentRun, HumanInputRequest, HumanInputState, RunStatus
+from src.agent.models import (
+    CONTINUE_PENDING_TASKS,
+    MODEL_OUTPUT_BLOCKED,
+    TOOL_BUDGET_EXHAUSTED,
+    AgentEvent,
+    AgentRun,
+    HumanInputRequest,
+    HumanInputState,
+    RunStatus,
+)
 from src.agent.observability import AgentRunObserver
 from src.agent.providers.base import ModelProvider, ToolCall
 from src.agent.providers.errors import ModelRequestError
@@ -73,6 +82,7 @@ class AgentExecutor:
         context_character_limit: int = 50_000,
     ) -> None:
         self.provider = provider
+        self._provider_factory: Callable[[], ModelProvider] | None = None
         self.tools = tools
         self.max_iterations = max_iterations
         self.max_tool_calls = max_tool_calls
@@ -81,6 +91,16 @@ class AgentExecutor:
         self.persistence = persistence
         self.context_message_limit = context_message_limit
         self.context_character_limit = context_character_limit
+
+    @contextmanager
+    def scoped_provider(self, factory: Callable[[], ModelProvider]) -> Iterator[None]:
+        """Build the specialist's provider only if a step needs a model turn."""
+        previous = self.provider, self._provider_factory
+        self.provider, self._provider_factory = None, factory
+        try:
+            yield
+        finally:
+            self.provider, self._provider_factory = previous
 
     async def run(
         self, run: AgentRun, *, workflow: Callable[[AgentRun], Awaitable[None]] | None = None
@@ -130,17 +150,21 @@ class AgentExecutor:
             run.status = RunStatus.FAILED
             run.error = str(exc)
             run.finished_at = datetime.now(UTC)
+            failure_stage = exc.stage if isinstance(exc, _RunNotResumableError) else "failed"
             try:
-                await self.checkpoint(run, stage="failed")
+                await self.checkpoint(run, stage=failure_stage)
                 if self.persistence is not None:
                     await self.persistence.finalize(run)
             except Exception as checkpoint_exc:
                 logger.warning("Failed to persist failed run: %s", type(checkpoint_exc).__name__)
             try:
+                failure = {"status": run.status.value, "message": str(exc)}
+                if failure_stage != "failed":
+                    failure["failure_reason"] = failure_stage
                 await self.emit(
                     run,
                     "run.failed",
-                    {"status": run.status.value, "message": str(exc)},
+                    failure,
                     severity=Severity.ERROR,
                 )
             except Exception as event_exc:
@@ -211,7 +235,7 @@ class AgentExecutor:
                 return ToolResult.model_validate(event.payload["result"])
         self._check_cancel(run)
         if run.tool_count >= self.max_tool_calls:
-            raise RuntimeError("超过最大工具调用次数")
+            raise _RunNotResumableError("本轮工具调用次数已用完。", TOOL_BUDGET_EXHAUSTED)
         run.tool_count += 1
         replies: list[dict[str, Any]] = []
         await self._execute_tool(run, call, replies)
@@ -228,7 +252,7 @@ class AgentExecutor:
         )
         if run.human_input is None and not run.pending_tool_calls and not executed:
             run.messages.append(_assistant_tool_call(call))
-            run.pending_tool_calls = [_serialize_tool_call(call)]
+            run.pending_tool_calls = [_serialize_tool_call(call, run.sequence)]
             await self.checkpoint(run, stage="tools_pending")
         await self.run_turns(run, evidence_answer=evidence_answer)
 
@@ -240,32 +264,44 @@ class AgentExecutor:
         messages = [dict(message) for message in run.messages]
         iteration = int(run.iteration)
         tool_count = int(run.tool_count)
-        if run.human_input and run.human_input.answer is not None:
-            await self.emit(run, "input.accepted", {
-                "request_id": run.human_input.request_id,
-                "answer": run.human_input.answer,
-                "action": run.human_input.action,
-            })
-            async with observed_operation(
-                self.observer.client if self.observer else None,
-                "human_input_received", kind=SpanKind.INTERNAL,
-                input_data={
-                    "request_id": run.human_input.request_id, "answer": run.human_input.answer,
-                },
-            ) as span:
-                if span:
-                    span.output_data = {"application_run_id": run.id, "status": "resuming"}
-            if not run.pending_tool_calls:
-                call = ToolCall(
-                    id=f"resume_{uuid.uuid4().hex}", name=run.human_input.tool_name,
-                    arguments=run.human_input.tool_arguments,
+        pending = run.human_input
+        if pending and pending.answer is not None:
+            if pending.tool_call_id is None:
+                # Older checkpoints kept the paused tool outside the pending batch.
+                head = (
+                    _deserialize_tool_call(run.pending_tool_calls[0])
+                    if run.pending_tool_calls else None
                 )
-                messages.append(_assistant_tool_call(call))
-                run.pending_tool_calls = [_serialize_tool_call(call)]
+                if not (
+                    head and head.id.startswith("resume_") and head.name == pending.tool_name
+                    and head.arguments == pending.tool_arguments
+                ):
+                    head = ToolCall(
+                        f"resume_{pending.request_id}", pending.tool_name, pending.tool_arguments,
+                    )
+                    messages.append(_assistant_tool_call(head))
+                    run.pending_tool_calls.insert(0, _serialize_tool_call(head, run.sequence))
+                pending.tool_call_id = head.id
                 await self._save_checkpoint(
                     run, messages, iteration=iteration, tool_count=tool_count,
                     stage="input_resume_pending",
                 )
+            if not any(
+                event.type == "input.accepted"
+                and event.payload.get("request_id") == pending.request_id
+                for event in run.events
+            ):
+                await self.emit(run, "input.accepted", {
+                    "request_id": pending.request_id, "answer": pending.answer,
+                    "action": pending.action, "tool_call_id": pending.tool_call_id,
+                })
+                async with observed_operation(
+                    self.observer.client if self.observer else None,
+                    "human_input_received", kind=SpanKind.INTERNAL,
+                    input_data={"request_id": pending.request_id, "answer": pending.answer},
+                ) as span:
+                    if span:
+                        span.output_data = {"application_run_id": run.id, "status": "resuming"}
         if run.pending_tool_calls:
             iteration, tool_count = await self._execute_pending_tools(
                 run,
@@ -273,7 +309,7 @@ class AgentExecutor:
                 iteration=iteration,
                 tool_count=tool_count,
             )
-        if await self._wait_for_input(run, messages):
+        if run.terminal or await self._wait_for_input(run, messages):
             return
 
         if iteration >= self.max_iterations:
@@ -289,7 +325,7 @@ class AgentExecutor:
                 if isinstance(continuation, ToolCall):
                     messages.append(_assistant_tool_call(continuation))
                     run.pending_tool_calls = [
-                        {**_serialize_tool_call(continuation), "planned": True},
+                        {**_serialize_tool_call(continuation, run.sequence), "planned": True},
                     ]
                     await self._save_checkpoint(
                         run, messages, iteration=iteration, tool_count=tool_count,
@@ -298,13 +334,15 @@ class AgentExecutor:
                     iteration, tool_count = await self._execute_pending_tools(
                         run, messages, iteration=iteration, tool_count=tool_count,
                     )
-                    if await self._wait_for_input(run, messages):
+                    if run.terminal or await self._wait_for_input(run, messages):
                         return
                     iteration = min(iteration, self.max_iterations - 1)
                     continue
             if evidence_answer and (answer := evidence_answer(run)) is not None:
                 await self._complete(run, messages, answer, iteration, tool_count)
                 return
+            if self.provider is None and self._provider_factory is not None:
+                self.provider = self._provider_factory()
             provider = self.provider
             if provider is None:
                 raise RuntimeError("此本地工作流未配置文本模型。")
@@ -497,7 +535,9 @@ class AgentExecutor:
                     ],
                 }
                 messages.append(assistant_message)
-                run.pending_tool_calls = [_serialize_tool_call(call) for call in pending_calls]
+                run.pending_tool_calls = [
+                    _serialize_tool_call(call, run.sequence) for call in pending_calls
+                ]
                 await self._save_checkpoint(
                     run,
                     messages,
@@ -511,7 +551,7 @@ class AgentExecutor:
                     iteration=iteration,
                     tool_count=tool_count,
                 )
-                if await self._wait_for_input(run, messages):
+                if run.terminal or await self._wait_for_input(run, messages):
                     return
                 continue
 
@@ -522,7 +562,22 @@ class AgentExecutor:
                 discard_body_on_control_markup=force_summary,
             )
             final_text = sanitized.content
-            if evidence_answer:
+            if finish_reason in {"length", "content_filter"}:
+                blocked = finish_reason == "content_filter"
+                notice = "模型输出被服务商拦截。" if blocked else "回复在生成时被截断。"
+                has_receipt = _has_usable_tool_result(run)
+                if blocked or evidence_answer:
+                    final_text = ""
+                if not final_text and not has_receipt:
+                    if blocked:
+                        raise _RunNotResumableError(notice, MODEL_OUTPUT_BLOCKED)
+                    raise RuntimeError(notice)
+                if has_receipt:
+                    notice += "已保留本轮取得的工具结果。"
+                final_text = f"{final_text}\n\n{notice}" if final_text else notice
+                run.partial = True
+                run.completion_mode = "content_filter" if blocked else "output_truncated"
+            elif evidence_answer:
                 final_text = "本轮没有取得可复核的数据回执。请核对问题条件，或稍后重新查询。"
             elif force_summary:
                 final_text = _budget_completion_text(
@@ -542,6 +597,16 @@ class AgentExecutor:
         self, run: AgentRun, messages: list[dict[str, Any]], text: str,
         iteration: int, tool_count: int,
     ) -> None:
+        if remaining := run.dispatch_state.get("remaining_requests"):
+            previews = []
+            for request in remaining:
+                preview = " ".join(request.split())
+                previews.append(preview if len(preview) <= 120 else f"{preview[:120]}…")
+            text += "\n\n**待处理事项**\n" + "\n".join(f"- {preview}" for preview in previews)
+            if run.thread_id and run.conversation_id:
+                text += f"\n\n在此会话回复「{CONTINUE_PENDING_TASKS}」，可处理下一项。"
+            run.partial = True
+            run.completion_mode = run.completion_mode or "remaining_tasks"
         messages.append({"role": "assistant", "content": text})
         run.messages = [dict(message) for message in messages]
         await self.emit(run, "message.completed", {"content": text})
@@ -563,18 +628,28 @@ class AgentExecutor:
         """Let an opt-in workflow schedule its next step or deliver a receipt-based answer."""
         for tool in self.tools.values():
             continuation = getattr(tool, "planned_continuation", None)
-            if continuation and (step := continuation(run, can_call, self.tools.names())) is not None:
+            if continuation and (
+                step := continuation(run, can_call, self.tools.names())
+            ) is not None:
                 return step
         return None
 
-    async def _recover_planned_tool(self, run: AgentRun, call: ToolCall) -> dict[str, Any] | None:
+    async def _recover_tool_receipt(
+        self, run: AgentRun, call: ToolCall, *, after_sequence: int, planned: bool,
+    ) -> tuple[dict[str, Any], bool] | None:
         for event in reversed(run.events):
-            if event.payload.get("tool_call_id") != call.id:
+            if event.sequence <= after_sequence:
+                break
+            if (
+                event.payload.get("tool_call_id") != call.id
+                or event.payload.get("name") != call.name
+            ):
                 continue
             if event.type in {"tool.completed", "tool.failed"}:
-                # The receipt can be persisted before its message checkpoint.
-                return event.payload["result"]
+                return event.payload["result"], not event.payload.get("reused")
             if event.type == "tool.started":
+                if not planned:
+                    return None
                 # An interrupted provider call has unknown outcome. Do not replay it automatically.
                 result = ToolResult(
                     success=False, error="工具调用已中断，结果未确认。", error_code="INTERRUPTED",
@@ -583,7 +658,7 @@ class AgentExecutor:
                     "tool_call_id": call.id, "name": call.name, "result": result,
                     "error_code": "INTERRUPTED", "latency_ms": None,
                 })
-                return result
+                return result, True
         return None
 
     async def _execute_pending_tools(
@@ -594,18 +669,40 @@ class AgentExecutor:
         iteration: int,
         tool_count: int,
     ) -> tuple[int, int]:
-        while run.pending_tool_calls:
+        while run.pending_tool_calls and (
+            run.human_input is None or run.human_input.answer is not None
+        ):
             self._check_cancel(run)
             pending_call = run.pending_tool_calls[0]
             call = _deserialize_tool_call(pending_call)
             planned = bool(pending_call.get("planned"))
-            receipt = await self._recover_planned_tool(run, call) if planned else None
-            cached = None if planned else _find_cached_success(messages, call)
+            waiting = run.human_input
+            resuming = waiting is not None and waiting.tool_call_id == call.id
+            after_sequence = pending_call.get("queued_after_sequence")
+            if after_sequence is None:
+                # Older model batches can be located by their last model invocation.
+                after_sequence = 0 if planned else next((
+                    event.sequence for event in reversed(run.events)
+                    if event.type == "stage.changed"
+                    and event.payload.get("stage") == "calling_model"
+                ), 0)
+            if resuming:
+                # A previous suspension receipt belongs to the attempt before this answer.
+                after_sequence = next((
+                    event.sequence for event in reversed(run.events)
+                    if event.type == "input.accepted"
+                    and event.payload.get("request_id") == waiting.request_id
+                ), after_sequence)
+            receipt = await self._recover_tool_receipt(
+                run, call, after_sequence=after_sequence, planned=planned,
+            )
+            cached = None if planned or resuming else _find_cached_success(messages, call)
             if receipt is not None:
-                tool_count += 1
+                result, counted = receipt
+                tool_count += int(counted)
                 messages.append({
                     "role": "tool", "tool_call_id": call.id, "name": call.name,
-                    "content": json.dumps(receipt, ensure_ascii=False),
+                    "content": json.dumps(result, ensure_ascii=False),
                 })
             elif cached is not None:
                 result_payload, reused_from_call_id = cached
@@ -617,31 +714,40 @@ class AgentExecutor:
                     reused_from_call_id=reused_from_call_id,
                 )
             else:
+                if tool_count >= self.max_tool_calls:
+                    notice = "本轮工具调用次数已用完。"
+                    if not _has_usable_tool_result(run):
+                        raise _RunNotResumableError(
+                            notice + "没有取得可用结果。", TOOL_BUDGET_EXHAUSTED,
+                        )
+                    run.pending_tool_calls = []
+                    run.human_input = None
+                    run.partial = True
+                    run.completion_mode = "tool_budget_limit"
+                    await self._complete(
+                        run, messages, notice + "已保留成功取得的结果，其余步骤尚未执行。",
+                        iteration, tool_count,
+                    )
+                    break
                 tool_count += 1
-                if tool_count > self.max_tool_calls:
-                    raise RuntimeError("超过最大工具调用次数")
                 await self._execute_tool(run, call, messages, planned=planned)
-            payload = json.loads(messages[-1]["content"])
+            reply = messages.pop()
+            payload = json.loads(reply["content"])
             request = (payload.get("metadata") or {}).get("human_input")
-            waiting = run.human_input
-            if request is not None and (waiting is None or waiting.answer is not None):
+            if request is not None:
                 validated = HumanInputRequest.model_validate(request)
                 run.human_input = HumanInputState(
                     **validated.model_dump(), request_id=f"input_{uuid.uuid4().hex}",
-                    tool_name=call.name,
+                    tool_name=call.name, tool_call_id=call.id,
                     tool_arguments=call.arguments, tool_result=payload,
                 )
-            elif (
-                waiting and waiting.answer is not None and waiting.tool_name == call.name
-                and waiting.tool_arguments == call.arguments
-            ):
-                run.human_input = None
-            run.pending_tool_calls = run.pending_tool_calls[1:]
-            run.tool_count = tool_count
-            if not run.pending_tool_calls:
-                iteration += 1
-                run.iteration = iteration
-            run.messages = [dict(message) for message in messages]
+            else:
+                if resuming:
+                    run.human_input = None
+                _insert_tool_reply(messages, reply)
+                run.pending_tool_calls = run.pending_tool_calls[1:]
+                if not run.pending_tool_calls:
+                    iteration += 1
             await self._save_checkpoint(
                 run,
                 messages,
@@ -665,6 +771,8 @@ class AgentExecutor:
             "allow_use_available": pending.allow_use_available,
             **_specialist_payload(run),
         }
+        if pending.tool_call_id:
+            waiting["tool_call_id"] = pending.tool_call_id
         events = (
             AgentEvent(run_id=run.id, sequence=run.sequence + 1, type="message.completed",
                        payload={"content": text}),
@@ -811,10 +919,7 @@ class AgentExecutor:
                 if intent := run.dispatch_state.get("intent"):
                     metadata["user_intent"] = intent
                 pending = run.human_input
-                if (
-                    pending and pending.answer is not None and pending.tool_name == call.name
-                    and pending.tool_arguments == call.arguments
-                ):
+                if pending and pending.answer is not None and pending.tool_call_id == call.id:
                     metadata["human_input_resume"] = pending.model_dump(mode="json")
                 if prepare_turn := getattr(tool, "turn_runtime_metadata", None):
                     metadata.update(prepare_turn(run))
@@ -944,9 +1049,29 @@ def _assistant_tool_call(call: ToolCall) -> dict[str, Any]:
     }]}
 
 
+def _insert_tool_reply(messages: list[dict[str, Any]], reply: dict[str, Any]) -> None:
+    # Waiting questions and answers can follow the original tool-call message.
+    for index in range(len(messages) - 1, -1, -1):
+        calls = messages[index].get("tool_calls") or []
+        if any(call.get("id") == reply["tool_call_id"] for call in calls):
+            position = index + 1
+            while position < len(messages) and messages[position]["role"] == "tool":
+                position += 1
+            messages.insert(position, reply)
+            return
+    messages.append(reply)
+
+
 def _has_reused_tool_result(run: AgentRun) -> bool:
     return any(
         event.type == "tool.completed" and event.payload.get("reused") is True
+        for event in run.events
+    )
+
+
+def _has_usable_tool_result(run: AgentRun) -> bool:
+    return any(
+        event.type == "tool.completed" and bool((event.payload.get("result") or {}).get("data"))
         for event in run.events
     )
 
@@ -1039,8 +1164,11 @@ def _budget_fallback(run: AgentRun) -> str:
     return "\n\n".join(sections)
 
 
-def _serialize_tool_call(call: ToolCall) -> dict[str, Any]:
-    return {"id": call.id, "name": call.name, "arguments": dict(call.arguments)}
+def _serialize_tool_call(call: ToolCall, queued_after_sequence: int) -> dict[str, Any]:
+    return {
+        "id": call.id, "name": call.name, "arguments": dict(call.arguments),
+        "queued_after_sequence": queued_after_sequence,
+    }
 
 
 def _deserialize_tool_call(payload: dict[str, Any]) -> ToolCall:
@@ -1053,3 +1181,9 @@ def _deserialize_tool_call(payload: dict[str, Any]) -> ToolCall:
 
 class _RunCancelledError(Exception):
     pass
+
+
+class _RunNotResumableError(RuntimeError):
+    def __init__(self, message: str, stage: str) -> None:
+        super().__init__(message)
+        self.stage = stage

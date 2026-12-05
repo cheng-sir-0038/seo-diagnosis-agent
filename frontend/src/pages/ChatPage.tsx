@@ -377,7 +377,7 @@ export function ChatPage() {
   const heading = (inspectingTask ? taskTitle : undefined) ?? (readingHistory ? active.title : undefined)
     ?? (taskQuestion?.documents?.length ? '资料问答' : taskQuestion?.content.slice(0, 120)) ?? active.title
   const canResume = !readOnly && !running && failed && !pendingSubmission && verified?.id === actionRunId && !!verified?.checkpoint
-    && ['FAILED', 'RECOVERY_BLOCKED'].includes(verified.status.toUpperCase())
+    && verified.can_resume !== false && ['FAILED', 'RECOVERY_BLOCKED'].includes(verified.status.toUpperCase())
   const conversationsByRun = useMemo(() => {
     const byRun = new Map<string, Conversation>()
     if (view === 'observability') {

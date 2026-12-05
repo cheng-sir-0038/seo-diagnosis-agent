@@ -63,6 +63,7 @@ export async function submitAgentInput(
 export interface AgentRunDetail {
   id: string
   status: string
+  can_resume?: boolean
   current_stage?: string | null
   task_status?: string | null
   error_message?: string | null

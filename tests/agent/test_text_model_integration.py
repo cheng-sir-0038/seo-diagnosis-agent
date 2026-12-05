@@ -162,7 +162,9 @@ class TextUpstream:
 
 
 @asynccontextmanager
-async def model_api(tmp_path, monkeypatch, *, openai=True, deepseek=False, selection="auto", timeout=5):
+async def model_api(
+    tmp_path, monkeypatch, *, openai=True, deepseek=False, selection="auto", timeout=5, overrides=None,
+):
     upstream = TextUpstream()
     server = web.AppRunner(upstream.app, access_log=None)
     await server.setup()
@@ -171,7 +173,7 @@ async def model_api(tmp_path, monkeypatch, *, openai=True, deepseek=False, selec
         port = server.addresses[0][1]
         monkeypatch.setenv("WORKSPACE_SOURCE_CONFIG", str(tmp_path / "source-settings.json"))
         config = Settings(
-            _env_file=None, agent_model_provider=selection,
+            _env_file=None, agent_model_provider=selection, agent_model_overrides=overrides or {},
             openai_api_key=KEYS["openai"] if openai else "",
             deepseek_api_key=KEYS["deepseek"] if deepseek else "",
             openai_base_url=f"http://127.0.0.1:{port}/openai/v1",
@@ -192,6 +194,7 @@ async def model_api(tmp_path, monkeypatch, *, openai=True, deepseek=False, selec
         monkeypatch.setattr(runtime.structured_model_automation.model_runner, "observability", None)
         api = FastAPI()
         api.include_router(chat.router, prefix="/api/v1")
+        api.include_router(chat.site_chat_router, prefix="/api/v1")
         api.include_router(agent.router, prefix="/api/v1")
         async with AsyncClient(transport=ASGITransport(app=api), base_url="http://test") as client:
             yield client, upstream, manager
@@ -377,6 +380,15 @@ async def test_observability_records_returned_model_and_sanitized_failure(pg_url
             assert (restored.model_provider, restored.model_name) == ("openai", "openai-actual-snapshot")
             upstream.error = (401, "invalid_api_key")
             _, failed = await run_api(client, manager, "chat")
+            # This checkpoint predates requested-model references. Its actual reported
+            # model may be a different string from the alias used to make the request.
+            failed.dispatch_state.pop("text_model_ref")
+            failed.dispatch_state.pop("specialist_model_refs")
+            await store.save_checkpoint(
+                failed, messages=failed.messages, iteration=failed.iteration,
+                tool_count=failed.tool_count, pending_tool_calls=failed.pending_tool_calls,
+                stage="failed", token_usage=failed.token_usage,
+            )
             request_count = len(upstream.requests)
             monkeypatch.setattr(chat, "settings", chat.settings.model_copy(
                 update={"agent_model_provider": "deepseek"},
@@ -526,3 +538,130 @@ async def test_one_registration_drives_promptops_tools_and_recovery(pg_url, tmp_
     finally:
         await business_db.shutdown()
         await prompt_db.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_workspace_and_site_chat_use_seo_assignment(tmp_path, monkeypatch):
+    async with model_api(
+        tmp_path, monkeypatch, deepseek=True, overrides={"seo": "deepseek/seo-editor"},
+    ) as (client, upstream, manager):
+        events, run = await run_api(client, manager, "chat")
+        assert "event: run.completed" in events, run.error
+        assert (run.model_provider, run.model_name) == ("deepseek", "deepseek-actual-snapshot")
+        assert [(recipient, payload["model"]) for recipient, payload in upstream.requests] == [
+            ("openai", "openai-requested-alias"), ("deepseek", "seo-editor"), ("deepseek", "seo-editor"),
+        ]
+
+        async def get_site(_site_id):
+            return {"id": "test-site", "domain": "example.com", "name": "Synthetic site", "status": "ACTIVE"}
+
+        monkeypatch.setattr(chat.seo_agent_system_service, "get_site", get_site)
+        upstream.requests.clear()
+        created = await client.post("/api/v1/seo-agent/chat/runs", json={
+            "site_id": "test-site", "messages": [{"role": "user", "content": f"读取 {TARGET}。"}],
+        })
+        assert created.status_code == 201, created.text
+        result = await asyncio.wait_for(client.get(created.json()["events_url"]), timeout=8)
+        assert "event: run.completed" in result.text
+        assert [(recipient, payload["model"]) for recipient, payload in upstream.requests] == [
+            ("deepseek", "seo-editor"), ("deepseek", "seo-editor"),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_retry_uses_original_specialist_alias_and_persisted_receipt(pg_url, tmp_path, monkeypatch):
+    database = SeoAgentDatabase(pg_url)
+    store = AgentChatHarnessStore(database)
+    async with model_api(
+        tmp_path, monkeypatch, deepseek=True, overrides={"seo": "deepseek/seo-at-start"},
+    ) as (client, upstream, manager):
+        await database.startup()
+        try:
+            monkeypatch.setattr(chat, "seo_chat_harness_store", store)
+            monkeypatch.setattr(chat, "seo_agent_system_service", SeoAgentSystemService(database))
+            completed_lookups = []
+
+            class FailAfterFirstLookup(SyntheticPageSource):
+                async def query_live(self, *, params, **kwargs):
+                    completed_lookups.append(params["url"])
+                    upstream.error = (429, "rate_limit_exceeded")
+                    return await super().query_live(params=params, **kwargs)
+
+            monkeypatch.setattr(chat, "facade", FailAfterFirstLookup())
+            events, failed = await run_api(client, manager, "chat")
+            assert "event: run.failed" in events and "event: tool.completed" in events
+            assert [(recipient, payload["model"]) for recipient, payload in upstream.requests] == [
+                ("openai", "openai-requested-alias"), ("deepseek", "seo-at-start"), ("deepseek", "seo-at-start"),
+            ]
+            detail = (await client.get(f"/api/v1/chat/runs/{failed.id}")).json()
+            state = detail["checkpoint"]["dispatch_state"]
+            assert state["text_model_ref"] == "openai/openai-requested-alias"
+            assert state["specialist_model_refs"] == {"seo": "deepseek/seo-at-start"}
+            assert all(key not in json.dumps(detail) for key in KEYS.values())
+
+            new_settings = chat.settings.model_copy(update={
+                "agent_model_provider": "deepseek", "deepseek_model": "new-default",
+                "agent_model_overrides": {"seo": "openai/seo-after-restart"},
+            })
+            monkeypatch.setattr(chat, "settings", new_settings)
+            recovered_manager = RunManager()
+            monkeypatch.setattr(chat, "run_manager", recovered_manager)
+            upstream.error = None
+            upstream.requests.clear()
+            retry = await client.post(f"/api/v1/chat/runs/{failed.id}/resume")
+            assert retry.status_code == 200 and retry.json()["run_id"] == failed.id
+            after = await asyncio.wait_for(client.get(f"/api/v1/chat/runs/{failed.id}/events"), timeout=8)
+            restored = recovered_manager.get(failed.id)
+            await restored.task
+            assert "event: run.completed" in after.text, restored.error
+            assert completed_lookups == [TARGET] and after.text.count("event: tool.completed") == 1
+            [(provider, payload)] = upstream.requests
+            assert (provider, payload["model"]) == ("deepseek", "seo-at-start")
+            assert any(PAGE_TITLE in message["content"] for message in payload["messages"] if message["role"] == "tool")
+        finally:
+            await database.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_procurement_intake_uses_specialist_model_and_can_finish_without_it(pg_url, tmp_path, monkeypatch):
+    from src.procurement_agent.models import DOMAIN
+
+    database = SeoAgentDatabase(pg_url)
+    async with model_api(
+        tmp_path, monkeypatch, deepseek=True, overrides={DOMAIN: "deepseek/intake-at-start"},
+    ) as (client, upstream, manager):
+        await database.startup()
+        try:
+            monkeypatch.setattr(chat, "seo_chat_harness_store", AgentChatHarnessStore(database))
+            upstream.route_reply = {"route": DOMAIN, "needs_page": False}
+            _, run = await run_api(client, manager, "chat")
+            pending = run.human_input
+            assert pending is not None
+            upstream.route_reply = {"procedure": "compare"}
+            # The running task should retain its original choice after a settings change.
+            config = chat.settings.model_copy(update={"agent_model_overrides": {DOMAIN: "openai/next-intake"}})
+            monkeypatch.setattr(chat, "settings", config)
+            path = f"/api/v1/chat/runs/{run.id}"
+            response = await client.post(f"{path}/input", json={
+                "request_id": pending.request_id, "answer": "我要比较两份采购报价。",
+            })
+            assert response.status_code == 200
+            await asyncio.wait_for(client.get(f"{path}/events"), timeout=8)
+            resumed = manager.get(run.id)
+            await resumed.task
+            assert [(recipient, payload["model"]) for recipient, payload in upstream.requests] == [
+                ("openai", "openai-requested-alias"), ("deepseek", "intake-at-start"),
+            ]
+            assert resumed.human_input is not None and resumed.human_input.request_id != pending.request_id
+
+            monkeypatch.setattr(chat, "settings", config.model_copy(update={"deepseek_api_key": ""}))
+            response = await client.post(f"{path}/input", json={
+                "request_id": resumed.human_input.request_id, "answer": "结束本次整理",
+            })
+            assert response.status_code == 200
+            result = await asyncio.wait_for(client.get(f"{path}/events"), timeout=8)
+            await manager.get(run.id).task
+            assert "event: run.completed" in result.text and "本次采购整理已结束" in result.text
+            assert len(upstream.requests) == 2
+        finally:
+            await database.shutdown()

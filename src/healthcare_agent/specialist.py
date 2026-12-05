@@ -123,7 +123,7 @@ async def execute_healthcare(execution: SpecialistExecution) -> None:
             span.output_data = {"status": run.status.value}
 
 
-async def collect_public_syllabus(execution: SpecialistExecution) -> dict[str, Any]:
+async def collect_public_syllabus(execution: SpecialistExecution) -> tuple[dict[str, Any], str]:
     """Return the verified public clause for the workbench's course handoff."""
     run, executor = execution.run, execution.executor
     skill_id = HealthcareSkill.SYLLABUS
@@ -140,13 +140,14 @@ async def collect_public_syllabus(execution: SpecialistExecution) -> dict[str, A
             raise ValueError(failure) from None
         run.dispatch_state["healthcare_skill"] = skill_id
         await execution.record_skill(skill, prompt.prompt_hash)
-        result = await executor.required_tool(run, ToolCall("handoff_syllabus", tool, {}))
+        call = ToolCall("handoff_syllabus", tool, {})
+        result = await executor.required_tool(run, call)
         evidence = public_rule_evidence(tool, result)
         if not evidence:
             raise ValueError(failure)
         if span:
             span.output_data = {"public_rule": evidence}
-        return evidence
+        return evidence, call.id
 
 
 _TOOL_USAGE = {

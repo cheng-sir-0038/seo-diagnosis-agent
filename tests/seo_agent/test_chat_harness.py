@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from src.agent.models import AgentRun, RunStatus
+from src.agent.models import AgentEvent, AgentRun, RunStatus
 from src.agent.providers.base import ModelChunk, ToolCall
 from src.agent.providers.fake import FakeModelProvider
 from src.agent.run_manager import RunManager
@@ -114,7 +114,104 @@ async def test_chat_harness_persists_task_thread_run_event_checkpoint_and_summar
 
 
 @pytest.mark.asyncio
-async def test_restart_resumes_after_completed_tool_without_repeating_it(pg_url: str) -> None:
+@pytest.mark.parametrize("interrupt_after_answer", [False, True])
+async def test_tool_batch_waits_for_each_answer_on_the_original_calls(
+    pg_url: str, interrupt_after_answer: bool,
+) -> None:
+    from src.agent.harness.persistence import StoreRunPersistence
+    from src.agent.harness.store import AgentChatHarnessStore
+    from src.agent.models import HumanInputAnswer
+
+    class AskingTool(AgentTool):
+        name = "check_detail"
+        description = "Check a detail that needs a user answer"
+        parameters_schema = {
+            "type": "object", "properties": {"field": {"type": "string"}}, "required": ["field"],
+        }
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str | None]] = []
+
+        async def execute(
+            self, arguments: dict[str, Any], runtime: ToolRuntimeContext | None = None,
+        ) -> ToolResult:
+            field = arguments["field"]
+            resume = runtime.metadata.get("human_input_resume", {}) if runtime else {}
+            answer = resume.get("answer")
+            self.calls.append((field, answer))
+            if answer is None:
+                return ToolResult(success=True, metadata={
+                    "human_input": {"questions": [f"请补充{field}"]},
+                })
+            return ToolResult(success=True, data={"field": field, "answer": answer})
+
+    tool = AskingTool()
+    registry = ToolRegistry([tool])
+    database = SeoAgentDatabase(pg_url)
+    await database.startup()
+    store = AgentChatHarnessStore(database)
+    try:
+        created = await store.create_task_run(
+            site_id=None, conversation_id="multiple-inputs", title="核对两项",
+            user_intent="核对两项", messages=[{"role": "user", "content": "核对两项"}],
+            model_provider="fake", model_name="fake-model",
+        )
+        run = await store.restore_run(created.run_id)
+        planner = FakeModelProvider([[ModelChunk(tool_calls=[
+            ToolCall("first", tool.name, {"field": "规格"}),
+            ToolCall("second", tool.name, {"field": "预算"}),
+        ], finish_reason="tool_calls")]])
+        await AgentExecutor(planner, registry, persistence=StoreRunPersistence(store)).run(run)
+        assert tool.calls == [("规格", None)]
+
+        final_model = FakeModelProvider.text("两项已核对")
+        for call_id, field, answer in [("first", "规格", "200ml"), ("second", "预算", "800 元")]:
+            assert run.status == RunStatus.WAITING_FOR_INPUT
+            waiting = run.events[-1]
+            assert waiting.type == "run.waiting_for_input"
+            assert waiting.payload["tool_call_id"] == call_id
+            assert waiting.payload["questions"] == [f"请补充{field}"]
+            await store.submit_input(run.id, HumanInputAnswer(
+                request_id=waiting.payload["request_id"], answer=answer,
+            ))
+            run = await store.restore_run(created.run_id, mark_recovering=False)
+            if interrupt_after_answer and call_id == "first":
+                persistence = StoreRunPersistence(store)
+
+                async def pause_after_receipt(current: AgentRun, event: AgentEvent) -> None:
+                    await store.persist_event(current, event)
+                    if event.type == "tool.completed":
+                        current.request_pause()
+                        raise asyncio.CancelledError
+
+                persistence.persist_event = pause_after_receipt  # type: ignore[method-assign]
+                with pytest.raises(asyncio.CancelledError):
+                    await AgentExecutor(final_model, registry, persistence=persistence).run(run)
+                run = await store.restore_run(created.run_id)
+            await AgentExecutor(
+                final_model, registry, persistence=StoreRunPersistence(store),
+            ).run(run)
+
+        assert tool.calls == [("规格", None), ("规格", "200ml"), ("预算", None), ("预算", "800 元")]
+        assert run.status == RunStatus.COMPLETED and final_model.calls == 1
+        assert [e.payload["tool_call_id"] for e in run.events if e.type == "tool.started"] == [
+            "first", "first", "second", "second",
+        ]
+        call_index = next(i for i, message in enumerate(run.messages) if message.get("tool_calls"))
+        replies = run.messages[call_index + 1:call_index + 3]
+        assert [message["tool_call_id"] for message in replies] == ["first", "second"]
+        assert [json.loads(message["content"])["data"]["answer"] for message in replies] == [
+            "200ml", "800 元",
+        ]
+    finally:
+        await database.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before_checkpoint", [False, True])
+async def test_restart_resumes_after_completed_tool_without_repeating_it(
+    pg_url: str, before_checkpoint: bool,
+) -> None:
     from src.agent.harness.persistence import StoreRunPersistence
     from src.agent.harness.store import AgentChatHarnessStore
 
@@ -156,6 +253,7 @@ async def test_restart_resumes_after_completed_tool_without_repeating_it(pg_url:
     persistence = StoreRunPersistence(store)
 
     original_checkpoint = persistence.save_checkpoint
+    original_event = persistence.persist_event
 
     async def pause_after_tool(*args: Any, **kwargs: Any) -> None:
         await original_checkpoint(*args, **kwargs)
@@ -163,7 +261,16 @@ async def test_restart_resumes_after_completed_tool_without_repeating_it(pg_url:
             run.request_pause()
             raise asyncio.CancelledError
 
-    persistence.save_checkpoint = pause_after_tool  # type: ignore[method-assign]
+    async def pause_after_receipt(run: AgentRun, event: AgentEvent) -> None:
+        await original_event(run, event)
+        if event.type == "tool.completed":
+            run.request_pause()
+            raise asyncio.CancelledError
+
+    if before_checkpoint:
+        persistence.persist_event = pause_after_receipt  # type: ignore[method-assign]
+    else:
+        persistence.save_checkpoint = pause_after_tool  # type: ignore[method-assign]
     first_task = asyncio.create_task(
         AgentExecutor(first_provider, registry, persistence=persistence).run(run)
     )
@@ -177,8 +284,8 @@ async def test_restart_resumes_after_completed_tool_without_repeating_it(pg_url:
     store = AgentChatHarnessStore(database)
     restored = await store.restore_run(created.run_id)
     assert restored.status == RunStatus.RECOVERING
-    assert restored.pending_tool_calls == []
-    assert any(message.get("role") == "tool" for message in restored.messages)
+    assert bool(restored.pending_tool_calls) == before_checkpoint
+    assert any(message.get("role") == "tool" for message in restored.messages) != before_checkpoint
 
     second_provider = FakeModelProvider(
         [[ModelChunk(text="基于已有工具结果完成。"), ModelChunk(finish_reason="stop")]]
@@ -191,6 +298,8 @@ async def test_restart_resumes_after_completed_tool_without_repeating_it(pg_url:
 
     assert restored.status == RunStatus.COMPLETED
     assert tool.calls == 1
+    assert restored.tool_count == 1
+    assert sum(event.type == "tool.completed" for event in restored.events) == 1
     assert second_provider.calls == 1
     final = await store.get_run(created.run_id)
     assert final["status"] == "COMPLETED"
@@ -271,7 +380,74 @@ def test_survival_summary_compacts_long_context_without_losing_current_turn() ->
     assert len(compacted) < len(messages)
     assert sum(len(json.dumps(item, ensure_ascii=False)) for item in compacted) <= 1200
     tool_message = next(item for item in compacted if item.get("role") == "tool")
-    assert "完整工具结果已保存在持久化 Checkpoint" in tool_message["content"]
+    assert tool_message == messages[-1]
+
+
+@pytest.mark.parametrize("oversized_arguments", [False, True])
+def test_compaction_keeps_user_constraints_and_whole_tool_call_groups(oversized_arguments) -> None:
+    from src.agent.harness.summary import SurvivalSummary, compact_model_context
+
+    confirmed_budget = {"role": "user", "content": "采购预算已确认 2800 元。"}
+    current_user = {"role": "user", "content": "请按新的报价再核算一次。"}
+    quote_call = {
+        "id": "quote",
+        "type": "function",
+        "function": {
+            "name": "shopping_compare_quotes",
+            "arguments": json.dumps({"note": "长报价" * 20_000} if oversized_arguments else {}),
+        },
+    }
+    verification_call = {
+        "id": "verification",
+        "type": "function",
+        "function": {"name": "check_catalog", "arguments": "{}"},
+    }
+    quote_reply = {
+        "role": "tool",
+        "name": "shopping_compare_quotes",
+        "tool_call_id": "quote",
+        "content": json.dumps({"success": True, "data": {
+            "budget_cny": "2800.00",
+            "quotes": [{
+                "supplier": "甲商家",
+                "actual_quantity": 60,
+                "known_subtotal_cny": "1284.75",
+                "total_cny": None,
+                "fees": {"shipping_cny": None},
+                "evidence": "报价材料" * 13_000,
+            }],
+        }}, ensure_ascii=False),
+    }
+    verification_reply = {
+        "role": "tool", "name": "check_catalog", "tool_call_id": "verification",
+        "content": '{"success":true}',
+    }
+    messages = [
+        {"role": "system", "content": "采购指引"},
+        confirmed_budget,
+        *[{"role": "assistant", "content": f"历史回复 {index}"} for index in range(24)],
+        current_user,
+        {"role": "assistant", "content": None, "tool_calls": [quote_call, verification_call]},
+        quote_reply,
+        verification_reply,
+    ]
+    compacted = compact_model_context(messages, SurvivalSummary())
+    assert confirmed_budget in compacted and current_user in compacted
+    assert len(compacted) <= 24
+    assert sum(len(json.dumps(item, ensure_ascii=False)) for item in compacted) <= 50_000
+    calls = [message["tool_calls"] for message in compacted if "tool_calls" in message]
+    replies = [message for message in compacted if message["role"] == "tool"]
+    if oversized_arguments:
+        assert calls == replies == []
+    else:
+        assert calls == [[quote_call, verification_call]]
+        assert [item["tool_call_id"] for item in replies] == ["quote", "verification"]
+        [row] = json.loads(replies[0]["content"])["data"]["quotes"]
+        assert row["known_subtotal_cny"] == "1284.75"
+        assert row["total_cny"] is None and row["fees"]["shipping_cny"] is None
+        assert row["actual_quantity"] == 60
+        assert len(row["evidence"]) < 1000
+    assert len(json.loads(quote_reply["content"])["data"]["quotes"][0]["evidence"]) == 52_000
 
 
 @pytest.mark.asyncio

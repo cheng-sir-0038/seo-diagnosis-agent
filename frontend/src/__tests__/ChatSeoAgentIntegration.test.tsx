@@ -809,8 +809,10 @@ describe('ChatPage SEO Agent integration', () => {
     expect(screen.queryByRole('button', { name: '恢复任务' })).toBeNull()
   })
 
-  it('keeps an early failure across reloads and only offers recovery with a checkpoint', async () => {
-    getAgentRun.mockResolvedValue({ id: 'run_1', status: 'FAILED', checkpoint: null, error_message: '无法读取资料' })
+  it.each([null, { id: 'checkpoint-1' }])('keeps a non-resumable failure across reloads (%j)', async (checkpoint) => {
+    getAgentRun.mockResolvedValue({
+      id: 'run_1', status: 'FAILED', checkpoint, can_resume: false, error_message: '无法读取资料',
+    })
     streamAgentEvents.mockImplementationOnce(async (_url, publish: (item: AgentEvent) => void) => {
       publish(event(1, 'run.started', {}))
       publish(event(2, 'run.failed', { message: '无法读取资料' }))

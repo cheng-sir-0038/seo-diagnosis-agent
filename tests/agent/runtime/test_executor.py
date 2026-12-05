@@ -34,6 +34,37 @@ async def test_agent_loop_executes_tool_then_continues() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "text", "with_receipt", "status"),
+    [
+        ("length", "已核对第一项，接下来", False, RunStatus.COMPLETED),
+        ("content_filter", "", False, RunStatus.FAILED),
+        ("content_filter", "", True, RunStatus.COMPLETED),
+    ],
+)
+async def test_agent_loop_reports_incomplete_model_output(reason, text, with_receipt, status):
+    from src.agent.providers.base import ModelChunk, ToolCall
+
+    turns = [[ModelChunk(text=text, finish_reason=reason)]]
+    if with_receipt:
+        turns.insert(0, [ModelChunk(
+            tool_calls=[ToolCall("math", "calculator", {"expression": "2 + 3"})],
+            finish_reason="tool_calls",
+        )])
+    run = RunManager().create_run([{"role": "user", "content": "核对结果"}])
+    await AgentExecutor(FakeModelProvider(turns), build_default_registry()).run(run)
+    assert run.status == status
+    if status == RunStatus.COMPLETED:
+        assert run.events[-1].payload["partial"] is True
+        assert run.events[-1].payload["completion_mode"] == (
+            "output_truncated" if reason == "length" else "content_filter"
+        )
+    else:
+        assert "拦截" in run.events[-1].payload["message"]
+        assert not any(event.type == "message.completed" for event in run.events)
+
+
+@pytest.mark.asyncio
 async def test_agent_loop_failure_sets_finished_at() -> None:
     manager = RunManager()
     run = manager.create_run([{"role": "user", "content": "test"}])

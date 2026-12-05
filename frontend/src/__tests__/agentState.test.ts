@@ -130,17 +130,21 @@ describe('reduceAgentEvent', () => {
     expect(failed.agentRuns[0].startedAt).toBe(waiting.agentRuns[0].startedAt)
   })
 
-  it('marks budget completion as a partial successful result', () => {
+  it.each([
+    ['budget_limit', '已基于现有证据完成'],
+    ['output_truncated', '回复未完整生成'],
+    ['remaining_tasks', '还有待处理事项'],
+  ])('shows the partial result reason for %s', (mode, label) => {
     const done = reduceAgentEvent(initialRunState, event(1, 'run.completed', {
       status: 'completed',
       partial: true,
-      completion_mode: 'budget_limit',
+      completion_mode: mode,
     }))
 
     expect(done.status).toBe('completed')
-    expect(done.stage).toBe('已基于现有证据完成')
+    expect(done.stage).toBe(label)
     expect(done.partial).toBe(true)
-    expect(done.completionMode).toBe('budget_limit')
+    expect(done.completionMode).toBe(mode)
     expect(done.error).toBeUndefined()
   })
 
