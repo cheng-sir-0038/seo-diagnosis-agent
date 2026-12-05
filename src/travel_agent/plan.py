@@ -414,7 +414,7 @@ def _choose(
     return sorted(variants + extra, key=_constraint_rank)[:limit]
 
 
-def _pick(plans: list[dict], modes: dict[str, str]) -> list[dict]:
+def _pick(plans: list[dict], modes: dict[str, str], user_offer_ids: set[str]) -> list[dict]:
     ordered = sorted(plans, key=_priority)
     mode_pairs = {
         plan["id"]: (modes.get(plan["transport"]), modes.get(plan["return_transport"]))
@@ -432,7 +432,22 @@ def _pick(plans: list[dict], modes: dict[str, str]) -> list[dict]:
         reserve_partial = slots > 1 and bool(partial)
         picked += _choose(complete, slots - reserve_partial, mode_pairs, picked)
         picked += _choose(partial, _MAX_PLANS - len(picked), mode_pairs, picked)
-    return [dict(plan, label=f"方案 {index}") for index, plan in enumerate(picked, 1)]
+    offer_fields = {"outbound": "transport", "return": "return_transport", "hotel": "hotel"}
+    user_plans = [
+        plan for plan in ordered
+        if all(
+            plan[offer_fields[leg]] in user_offer_ids and cost.get("amount") is not None
+            for leg, cost in plan["cost_items"].items() if leg in offer_fields
+        )
+    ]
+    user_plan = next((plan for plan in picked if plan in user_plans), None)
+    if user_plan is None and user_plans:
+        user_plan = user_plans[0]
+        picked = picked[:_MAX_PLANS - 1] + [user_plan]
+    return [
+        dict(plan, label="按你提供的报价" if plan is user_plan else f"方案 {index}")
+        for index, plan in enumerate(picked, 1)
+    ]
 
 
 def build_travel_plan(
@@ -460,4 +475,8 @@ def build_travel_plan(
     if not plans:
         return {"plans": [], "issues": ["暂未取得可按本次日期和顺序组合的行程候选。"]}
     modes = {offer["id"]: offer["mode"] for offer in outbound_choices + inbound_choices}
-    return {"plans": _pick(plans, modes), "issues": []}
+    user_offer_ids = {
+        offer["id"] for offer in outbound_choices + inbound_choices + hotel_choices
+        if offer.get("source") == "user"
+    }
+    return {"plans": _pick(plans, modes, user_offer_ids), "issues": []}

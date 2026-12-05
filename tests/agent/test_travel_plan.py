@@ -337,3 +337,29 @@ def test_hotel_only_does_not_require_transport():
     assert set(plan["cost_items"]) == {"hotel"}
     assert plan["known_cost"] == "795.20"
     assert plan["complete_price"]
+
+
+@pytest.mark.parametrize(("day", "hotel_cost", "total", "budget", "position"), [
+    ("03", "1600", "3600", "exceeded", 2),
+    ("02", "800", "2800", "unconfirmed", 0),
+])
+def test_user_quote_plan_visible_without_reordering_recommendations(day, hotel_cost, total, budget, position):
+    partial = [
+        _transport(f"partial-{i}", source="flyai", amount=None)
+        for i in range(3)
+    ]
+    request = _request(rooms=1, budget_cny="3500", venue="会场", return_on=f"2027-01-{day}")
+    hotel = _hotel(source="user", amount="800", check_out=f"2027-01-{day}")
+    manual = _transport("manual-out", amount="1000", price_basis="total")
+    inbound = _transport("manual-back", local_day=day, amount="1000", price_basis="total")
+    plans = _plan(request=request, outbound=[manual, *partial], inbound=[inbound], hotels=[hotel])["plans"]
+    original_partial = _plan(request=request, outbound=partial, inbound=[inbound], hotels=[hotel])["plans"]
+    assert len(plans) == 3
+    assert [i for i, p in enumerate(plans) if p["label"] == "按你提供的报价"] == [position]
+    manual_plan = plans[position]
+    assert manual_plan["known_cost"] == total
+    assert manual_plan["budget_status"] == budget
+    assert manual_plan["cost_items"]["hotel"]["amount"] == hotel_cost
+    assert sum(plan["transport"] == "manual-out" for plan in plans) == 1
+    if position == 2:
+        assert plans[:2] == original_partial[:2]
