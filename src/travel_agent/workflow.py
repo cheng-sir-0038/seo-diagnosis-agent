@@ -26,6 +26,8 @@ _CONTINUE = "travel_continue"
 _SELECT = re.compile(r"(?:(?:保存|选择|选)\s*(?:方案)?\s*|方案\s*)([1-9][0-9]?)|([1-9][0-9]?)")
 _FINISH = {"结束", "结束规划", "结束本次规划"}
 _REFRESH_TRANSPORT = {"重查交通", "重新查询交通", "重新查交通"}
+_REFRESH_WEATHER = {"重查天气", "重新查询天气", "重新查天气"}
+_WEATHER_RETRY_HINT = "天气查询失败，可回复「重查天气」。"
 _DIRECTIONS = ("outbound", "return")
 _NEAR_TERM_FORECAST_DAYS = 3
 
@@ -293,7 +295,9 @@ async def _gather(executor: AgentExecutor, run: AgentRun, data: dict) -> dict:
         )
         providers.append(_source(commute, "百度地图驾车", "baidu"))
     weather = await _call(
-        executor, run, WEATHER, {"city": destination, "start": depart_on, "end": return_on or depart_on}
+        executor, run, WEATHER,
+        {"city": destination, "start": depart_on, "end": return_on or depart_on},
+        attempt=data.get("weather_attempt", 0),
     )
     return {
         "request": request,
@@ -309,16 +313,16 @@ async def _gather(executor: AgentExecutor, run: AgentRun, data: dict) -> dict:
 
 
 async def _forecast_while_waiting(
-    executor: AgentExecutor, run: AgentRun, request: TripRequest
-) -> None:
+    executor: AgentExecutor, run: AgentRun, request: TripRequest, *, attempt: int,
+) -> dict | None:
     if not request.destination or run.tool_count >= executor.max_tool_calls - 1:
-        return
+        return None
     today = china_today()
     start = request.depart_on or request.return_on
     if start:
         end = request.return_on or start
         if today <= start <= end:
-            await _call(
+            return await _call(
                 executor,
                 run,
                 WEATHER,
@@ -327,10 +331,11 @@ async def _forecast_while_waiting(
                     "start": start.isoformat(),
                     "end": end.isoformat(),
                 },
+                attempt=attempt,
             )
-        return
+        return None
     end = today + timedelta(days=_NEAR_TERM_FORECAST_DAYS - 1)
-    await _call(
+    return await _call(
         executor,
         run,
         WEATHER,
@@ -340,6 +345,7 @@ async def _forecast_while_waiting(
             "end": end.isoformat(),
             "scope": WeatherScope.NEAR_TERM.value,
         },
+        attempt=attempt,
     )
 
 
@@ -438,6 +444,11 @@ async def run_travel(
                 data.pop("legs", None)
                 data["transport_attempt"] = data.get("transport_attempt", 0) + 1
                 data["processed_input"] = pending.request_id
+            elif needs_extraction and pending.answer.rstrip("。！？!?") in _REFRESH_WEATHER:
+                if run.tool_count >= executor.max_tool_calls - 1:
+                    raise _ToolBudgetError
+                data["weather_attempt"] = data.get("weather_attempt", 0) + 1
+                data["processed_input"] = pending.request_id
             elif needs_extraction:
                 try:
                     extraction = await planner.invoke(
@@ -451,6 +462,7 @@ async def run_travel(
                         },
                         operation="workspace.travel.intake",
                         business_object={"run_id": run.id},
+                        application_run=run,
                     )
                 except ValueError:
                     await _wait(executor, run, ["请用具体日期、地点或报价重新描述本次变更。"])
@@ -463,7 +475,9 @@ async def run_travel(
         request = TripRequest.model_validate(data["request"])
         questions = _questions(request)
         if questions:
-            await _forecast_while_waiting(executor, run, request)
+            forecast = await _forecast_while_waiting(
+                executor, run, request, attempt=data.get("weather_attempt", 0),
+            )
             summary = _confirmed_summary(request)
             notices = []
             for tool_name, requested in (
@@ -480,6 +494,8 @@ async def run_travel(
                     "可贴已有班次、报价或链接，我可以按现有资料整理。"
                     + (f"\n\n{summary}" if summary else "")
                 )
+            if forecast and forecast.get("status") == "error":
+                summary = "\n\n".join(filter(None, (summary, _WEATHER_RETRY_HINT)))
             await _wait(executor, run, questions, summary)
             return
         await executor.checkpoint(run, stage="travel_conditions_confirmed")
@@ -509,6 +525,8 @@ async def run_travel(
         for source in snapshot["providers"]
     ):
         note += "\n\n部分交通查询失败，可回复「重查交通」。"
+    if (snapshot.get("weather") or {}).get("status") == "error":
+        note += f"\n\n{_WEATHER_RETRY_HINT}"
     if snapshot["plans"]:
         await _wait(
             executor,

@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 SKILL_LOADED_EVENT = "skill.loaded"
 LoadDialog = Callable[[str, str, str], Awaitable[list[dict[str, str]]]]
-LoadToolData = Callable[[str, tuple[str, ...]], Awaitable[list[dict[str, Any]]]]
+LoadToolData = Callable[[str, tuple[str, ...]], Awaitable[list[tuple[str, dict[str, Any]]]]]
 
 
 def run_dialog(run: AgentRun) -> list[dict[str, str]]:

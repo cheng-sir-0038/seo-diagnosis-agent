@@ -1,5 +1,6 @@
 from copy import deepcopy
 
+import httpx
 import pytest
 
 from src.agent.models import AgentRun, RunStatus
@@ -129,3 +130,49 @@ async def test_registration_schedule_matches_the_requested_edition(tools):
     assert result.data["status"] == "matched"
     assert "1 月 29 日 10 时至 2 月 11 日 24 时" in result.data["description"]["fallback"]
     assert result.data["evidence"]["section"] == "一、考试报名"
+
+
+async def test_pubmed_sends_canonical_public_topics_and_rejects_mixed_input(tools, monkeypatch):
+    from src.healthcare_agent import pubmed
+
+    requests = []
+
+    def fake_ncbi(request):
+        requests.append(request)
+        assert request.url.host == "eutils.ncbi.nlm.nih.gov"
+        if request.url.path.endswith("/esearch.fcgi"):
+            assert dict(request.url.params) == {
+                "db": "pubmed", "retmode": "json", "term": "adolescent AND sleep duration",
+                "retmax": "3", "datetype": "pdat", "mindate": "2025", "maxdate": "2025",
+            }
+            return httpx.Response(200, json={"esearchresult": {"count": "1", "idlist": ["12345678"]}})
+        assert request.url.path.endswith("/esummary.fcgi")
+        assert dict(request.url.params) == {"db": "pubmed", "retmode": "json", "id": "12345678"}
+        return httpx.Response(200, json={"result": {"12345678": {
+            "title": "Synthetic sleep duration study", "pubdate": "2025 Feb",
+            "pubtype": ["Journal Article"], "fulljournalname": "Synthetic Journal",
+        }}})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(pubmed.httpx, "AsyncClient", lambda **options: client(
+        **options, transport=httpx.MockTransport(fake_ncbi),
+    ))
+    search = tools.get("pubmed_literature_search")
+    marker = "Synthetic-person-record-A912"
+    for query in (
+        f"青少年 AND 睡眠时长 AND {marker}",
+        f"adolescent sleep duration ({marker})",
+        f"adolescent OR {marker}",
+        "青少年睡眠时长 AND insomnia AND exercise AND asthma",
+    ):
+        rejected = await search.execute({"query": query})
+        assert not rejected.success and rejected.error_code == "PUBMED_TOPIC_NOT_SUPPORTED"
+        assert marker not in rejected.model_dump_json()
+    assert requests == []
+
+    result = await search.execute({"query": " 青少年， 睡眠时间 ", "from_year": 2025, "until_year": 2025})
+    assert result.success and result.data["query"] == "adolescent AND sleep duration"
+    [item] = result.data["items"]
+    assert (item["key"], item["url"]) == ("12345678", "https://pubmed.ncbi.nlm.nih.gov/12345678/")
+    assert item["metadata"][0] == {"label": "PMID", "value": "12345678"}
+    assert len(requests) == 2

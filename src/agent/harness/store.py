@@ -470,10 +470,11 @@ class AgentChatHarnessStore:
 
     async def completed_tool_data(
         self, conversation_id: str, names: tuple[str, ...],
-    ) -> list[dict[str, Any]]:
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Read successful tool receipts in event order, including runs still in progress."""
         payload = cast(AgentRunEventRow.payload_json, JSONB)
         query = (
-            select(payload["result"]["data"])
+            select(AgentRunEventRow.agent_run_id, payload["result"]["data"])
             .select_from(AgentRunEventRow)
             .join(AgentRunRow, AgentRunEventRow.agent_run_id == AgentRunRow.id)
             .join(WorkflowThreadRow, AgentRunRow.workflow_thread_id == WorkflowThreadRow.id)
@@ -482,14 +483,17 @@ class AgentChatHarnessStore:
                 WorkflowThreadRow.site_id.is_(None),
                 WorkflowThreadRow.workflow_type == "AGENT_CHAT",
                 AgentRunRow.trigger_type == "CHAT",
-                AgentRunRow.status == "COMPLETED",
                 AgentRunEventRow.event_type == "tool.completed",
                 payload["name"].astext.in_(names),
             )
-            .order_by(AgentRunRow.completed_at, AgentRunEventRow.created_at, AgentRunEventRow.id)
+            .order_by(
+                AgentRunEventRow.created_at,
+                AgentRunEventRow.agent_run_id,
+                AgentRunEventRow.sequence,
+            )
         )
         async with self.database.orm_session() as session:
-            return list(await session.scalars(query))
+            return [(run_id, data) for run_id, data in await session.execute(query)]
 
     async def get_run(self, run_id: str) -> dict[str, Any]:
         async with self.database.orm_session() as session:

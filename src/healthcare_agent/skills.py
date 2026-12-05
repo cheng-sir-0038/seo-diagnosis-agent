@@ -90,7 +90,8 @@ _SKILLS = SkillRegistry([
         name=HealthcareSkill.LITERATURE, domain=_DOMAIN, description="医学文献检索",
         tools=[PubMedLiteratureSearch.name],
         prompt_fragment=(
-            "查询必须有公开研究主题，可将疾病、干预或人群特征翻成英文关键词。"
+            "仅从查询工具列明的公开主题中选择关键词，用 AND 连接，保留用户要求的范围。"
+            "若主题超出支持范围，请如实说明，不改成相近主题。"
             "仅填明确要求的发文年份上下限；单一年份上下限相同。默认 3 篇，按用户要求在 1–5 篇内取样。"
             "个人病历、身份、联系方式及其他隐私信息不得进入外部检索词。"
             "以 PubMed 返回的题名、期刊、发表日期、文献类型、PMID 和链接为准，区分空结果与取数失败。"

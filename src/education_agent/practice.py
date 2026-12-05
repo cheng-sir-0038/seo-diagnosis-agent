@@ -234,11 +234,9 @@ class MathPractice(AgentTool):
         return len(progress.attempts) + progress.invalid_answers < self.limit
 
 
-def update_review_ids(previous: list[str], progress: dict) -> list[str]:
-    review = set(previous)
-    for attempt in PracticeProgress.model_validate(progress).attempts:
+def update_review_ids(review: set[str], attempts: list[Attempt]) -> None:
+    for attempt in attempts:
         if attempt.outcome == AnswerOutcome.INCORRECT:
             review.add(attempt.question_id)
         elif attempt.outcome == AnswerOutcome.CORRECT:
             review.discard(attempt.question_id)
-    return sorted(review)

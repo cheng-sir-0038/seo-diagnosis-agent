@@ -140,7 +140,9 @@ def _merge(saved: ProcurementIntake, updates: ProcurementIntake, text: str) -> P
     return ProcurementIntake.model_validate(request)
 
 
-async def _tool(executor: AgentExecutor, run: AgentRun, name: str, args: dict) -> ToolResult:
+async def _tool(
+    executor: AgentExecutor, run: AgentRun, name: str, args: dict,
+) -> tuple[str, ToolResult]:
     encoded = json.dumps(args, sort_keys=True, ensure_ascii=False).encode()
     if args.get("force_refresh") and run.human_input and run.human_input.answer:
         encoded += run.human_input.request_id.encode()
@@ -150,7 +152,7 @@ async def _tool(executor: AgentExecutor, run: AgentRun, name: str, args: dict) -
         for event in run.events
     ):
         raise _ToolBudgetError
-    return await executor.required_tool(run, call)
+    return call.id, await executor.required_tool(run, call)
 
 
 async def _wait(
@@ -197,7 +199,7 @@ async def _catalog(
         arguments["show_results"] = True
     if force_refresh and arguments.get("keywords"):
         arguments["force_refresh"] = True
-    result = await _tool(executor, run, CATALOG, arguments)
+    _, result = await _tool(executor, run, CATALOG, arguments)
     if result.success:
         return result.data["sources"]
     return [
@@ -286,6 +288,37 @@ def _comparison_summary(report: dict, procedure: Procedure) -> str:
     return "已有可核算总费用，目前没有完整方案满足已给出的预算或到货要求。"
 
 
+def _previous_calculation(run: AgentRun, procedure: Procedure | None) -> dict | None:
+    if procedure not in (None, Procedure.COMPARE, Procedure.LIST):
+        return None
+    name = _REPORT[procedure or Procedure.COMPARE]
+    previous_id = run.dispatch_state.get("procurement_comparison_call_id")
+    for event in reversed(run.events):
+        if event.type != "tool.completed" or event.payload.get("name") != name:
+            continue
+        call_id = event.payload["tool_call_id"]
+        if previous_id and call_id != previous_id:
+            continue
+        report = event.payload["result"]["data"]
+        if not isinstance(report, dict) or not report.get("quotes"):
+            return None
+        quote_fields = (
+            "item", "supplier", "specification", "unit", "needed_quantity", "actual_quantity",
+            "pack_size", "minimum_quantity", "price_cny", "price_basis", "known_subtotal_cny",
+            "total_cny", "fees", "delivery", "arrival_date", "issues",
+        )
+        quotes = [{field: row.get(field) for field in quote_fields} for row in report["quotes"]]
+        return {
+            "purpose": "上次核算回执，仅用于理解用户指的报价或组合。新增和更正以最新用户消息为准。",
+            "tool_call_id": call_id,
+            "budget_cny": report.get("budget_cny"),
+            "needed_by": report.get("needed_by"),
+            "quotes": quotes,
+            "plans": report.get("plans", []),
+        }
+    return None
+
+
 async def run_procurement(
     executor: AgentExecutor,
     run: AgentRun,
@@ -344,10 +377,12 @@ async def run_procurement(
                         "confirmed_request": intake.model_dump(
                             mode="json", exclude={"quotes", "records"}
                         ),
+                        "previous_calculation": _previous_calculation(run, intake.procedure),
                         "user_message": pending.answer,
                     },
                     operation="workspace.procurement.intake",
                     business_object={"run_id": run.id},
+                    application_run=run,
                 )
             except ValueError:
                 await _wait(
@@ -395,7 +430,7 @@ async def run_procurement(
         sources = [] if procedure == Procedure.RECONCILE else await _catalog(
             executor, run, intake, force_refresh=force_refresh,
         )
-        report = await _tool(
+        call_id, report = await _tool(
             executor,
             run,
             _REPORT[procedure],
@@ -422,6 +457,7 @@ async def run_procurement(
             "\n\n还有新凭证可以接着贴，完成后可回复「结束本次整理」。",
         )
         return
+    saved["procurement_comparison_call_id"] = call_id
     await _wait(
         executor,
         run,

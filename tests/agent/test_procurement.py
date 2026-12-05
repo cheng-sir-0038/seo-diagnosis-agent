@@ -145,6 +145,11 @@ def test_grounded_quote_checks_table_columns_and_does_not_use_conditional_freigh
     )
     row = grounded_quote(quote("甲商家", evidence=table), table)
     assert row and row.tiers[0].price_cny == 14 and row.shipping_cny == 60
+    scoped_table = table.replace("优惠\n", "优惠,费用适用数量\n") + ",60"
+    scoped = grounded_quote(
+        quote("甲商家", evidence=scoped_table, charges_for_quantity=1), scoped_table,
+    )
+    assert scoped and scoped.charges_for_quantity == 60 and scoped.shipping_cny == 60
 
     text = "甲商家纸杯200ml，1个装，1个起订，单价14元，满1000元包邮"
     row = grounded_quote(quote("甲商家", shipping_cny=0, evidence=text), text)
@@ -160,6 +165,28 @@ def test_grounded_quote_checks_table_columns_and_does_not_use_conditional_freigh
         table,
     )
     assert wrong and wrong.tiers == []
+
+
+@pytest.mark.parametrize(("fee_text", "expected_scope", "expected_shipping"), [
+    ("包邮，含税。", None, 0),
+    ("买50个时运费5元。", 50, 5),
+    ("运费5元（适用于50个）。", 50, 5),
+    ("50个运费5元，60个运费8元。", None, None),
+])
+def test_quote_fee_scope_requires_a_quantity_linked_to_the_fee(
+    fee_text, expected_scope, expected_shipping,
+):
+    text = f"甲商家纸杯200ml，1个装，1个起订，单价14元。{fee_text}"
+    row = grounded_quote(
+        quote(
+            "甲商家", evidence=text, charges_for_quantity=1,
+            shipping_cny=0 if "包邮" in text else 5,
+        ),
+        text,
+    )
+    assert row is not None
+    assert row.charges_for_quantity == expected_scope
+    assert row.shipping_cny == expected_shipping
 
 
 def item_record(kind: str, **values) -> Record:

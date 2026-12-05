@@ -440,6 +440,8 @@ async def test_procurement_reuses_a_run_and_reprices_without_a_provider_key(work
             "shipping_cny": 60, "tax_cny": 0, "fees_cny": 0, "discount_cny": 0,
         }]},
         {"needs": [{"item": "纸杯", "quantity": 120}]},
+        {"needs": [{"item": "纸杯", "quantity": 60}]},
+        {"budget_cny": 1600},
     ])
     async with workspace.serve() as api:
         receipt, events = await ask(api, "想买60个200ml纸杯，预算1000元，帮我比价。")
@@ -454,17 +456,66 @@ async def test_procurement_reuses_a_run_and_reprices_without_a_provider_key(work
         assert compare_result["quotes"][0]["total_cny"] == "900.00"
         assert compare_result["quotes"][0]["evidence"] == quote
         assert compare_result["view_type"] == "cards"
+        quote_receipt = next(
+            item for item in reversed(payloads(priced, "tool.completed"))
+            if item["name"] == PROCUREMENT_COMPARE
+        )
 
+    async with workspace.serve() as api:
         changed, _, _ = await answer_waiting(api, receipt, priced, "纸杯改为120个。")
+        planner_input = workspace.models.planner_inputs[-1]
+        prior = planner_input["previous_calculation"]
+        assert planner_input["confirmed_request"]["budget_cny"] == "1000"
+        assert prior["tool_call_id"] == quote_receipt["tool_call_id"]
+        assert prior["quotes"][0]["total_cny"] == "900.00"
+        assert prior["quotes"][0]["fees"]["shipping_cny"] == "60.00"
+        assert quote not in json.dumps(prior, ensure_ascii=False)
         new_quote = travel_result(changed, PROCUREMENT_COMPARE)["quotes"][0]
         assert (new_quote["price_minimum"], new_quote["actual_quantity"]) == (100, 120)
         assert new_quote["goods_cny"] == "1440.00" and new_quote["total_cny"] is None
         assert {"确认运费", "确认税费"} <= set(new_quote["issues"])
-        done, _, _ = await answer_waiting(api, receipt, changed, "结束本次整理")
+
+        restored, _, _ = await answer_waiting(api, receipt, changed, "纸杯改回60个。")
+        [prior_quote] = workspace.models.planner_inputs[-1]["previous_calculation"]["quotes"]
+        assert prior_quote["known_subtotal_cny"] == "1440.00"
+        assert prior_quote["total_cny"] is None and prior_quote["fees"]["shipping_cny"] is None
+        assert payloads(restored, "tool.completed") == payloads(changed, "tool.completed")
+
+        rechecked, _, _ = await answer_waiting(api, receipt, restored, "预算改为1600元。")
+        prior = workspace.models.planner_inputs[-1]["previous_calculation"]
+        assert prior["tool_call_id"] == quote_receipt["tool_call_id"]
+        assert prior["quotes"][0]["total_cny"] == "900.00"
+        assert travel_result(rechecked, PROCUREMENT_COMPARE)["budget_cny"] == "1600.00"
+        done, _, _ = await answer_waiting(api, receipt, rechecked, "结束本次整理")
         assert done[-1]["type"] == "run.completed"
         assert {tool["agent_run_id"] for tool in payloads(done, "tool.completed")} == {
             dispatch["agent_run_id"],
         }
+
+
+@pytest.mark.asyncio
+async def test_procurement_does_not_bind_fees_to_the_minimum_order(workspace, monkeypatch):
+    monkeypatch.setattr(chat.settings, "taobao_tbk_app_key", SecretStr(""))
+    monkeypatch.setattr(chat.settings, "taobao_tbk_local_catalog", False)
+    quote = "甲商家：纸杯200ml，1个装，1个起订，每个14元。包邮，含税，无附加费用，无优惠。"
+    workspace.models.decisions.append({
+        "route": "shopping_procurement",
+        "procurement": {
+            "procedure": "compare",
+            "needs": [{"item": "纸杯", "specification": "200ml", "unit": "个", "quantity": 60}],
+            "quotes": [{
+                "item": "纸杯", "supplier": "甲商家", "specification": "200ml", "unit": "个",
+                "pack_size": 1, "minimum_quantity": 1, "charges_for_quantity": 1, "evidence": quote,
+                "tiers": [{"minimum": 1, "price_cny": 14, "basis": "unit"}],
+                "shipping_cny": 0, "tax_cny": 0, "fees_cny": 0, "discount_cny": 0,
+            }],
+        },
+    })
+    async with workspace.serve() as api:
+        _, events = await ask(api, f"买60个200ml纸杯，请核算完整费用。{quote}")
+        [row] = travel_result(events, PROCUREMENT_COMPARE)["quotes"]
+        assert row["actual_quantity"] == 60 and row["total_cny"] == "840.00"
+        assert set(row["fees"].values()) == {"0.00"}
 
 
 @pytest.mark.asyncio
@@ -564,6 +615,62 @@ async def test_trip_weather_is_available_before_the_other_trip_details(workspace
         reply = payloads(first, "message.completed")[-1]["content"]
         assert "杭州" in reply
         assert "飞猪实时查询未配置" in reply and "可贴已有班次、报价或链接" in reply
+
+
+@pytest.mark.asyncio
+async def test_trip_weather_retry_reuses_other_receipts_and_keeps_attempts(workspace, monkeypatch):
+    monkeypatch.setattr("src.travel_agent.workflow.china_today", lambda: date(2026, 11, 23))
+    monkeypatch.setattr(chat.settings, "agent_max_tool_calls", 7)
+    weather_calls, transport_calls = [], []
+
+    async def forecast(city, start, end):
+        weather_calls.append((city, start.isoformat(), end.isoformat()))
+        if len(weather_calls) < 3:
+            return {"status": "error", "error_code": "timeout", "items": [],
+                    "message": "数据源查询超时，请稍后再试。"}
+        return {"status": "ok", "items": [{"date": start.isoformat()}]}
+
+    async def train(origin, destination, day, **_):
+        transport_calls.append((origin, destination, day.isoformat()))
+        return {"status": "no_results", "items": []}
+
+    monkeypatch.setattr(travel_context, "trip_weather", forecast)
+    monkeypatch.setattr(flyai, "search_transport", train)
+    workspace.models.decisions.extend([
+        {"route": "travel", "travel": {"request": {
+            "destination": "杭州", "depart_on": "2026-11-26", "transport": "one_way",
+            "lodging": False,
+        }}},
+        {"request": {"origin": "上海"}},
+    ])
+    async with workspace.serve() as api:
+        receipt, first = await ask(api, "11月26日去杭州出差，查单程交通和天气，不住宿。")
+        assert travel_result(first, WEATHER)["error_code"] == "timeout"
+
+        retried, path, body = await answer_waiting(api, receipt, first, "重查天气")
+        assert weather_calls == [("杭州", "2026-11-26", "2026-11-26")] * 2
+        assert retried[-1]["payload"]["questions"] == ["出发城市是哪里？"]
+        assert "重查天气" in payloads(first, "message.completed")[-1]["content"]
+        assert (await api.post(path, json=body)).json()["replayed"] is True
+
+    async with workspace.serve() as api:
+        with_origin, _, _ = await answer_waiting(api, receipt, retried, "从上海出发")
+        assert len(weather_calls) == 2
+        assert travel_result(with_origin, COMPARE)["weather"]["error_code"] == "timeout"
+        assert "重查天气" in payloads(with_origin, "message.completed")[-1]["content"]
+
+        updated, _, _ = await answer_waiting(api, receipt, with_origin, "重新查询天气。")
+        assert travel_result(updated, COMPARE)["weather"]["status"] == "ok"
+        assert weather_calls == [("杭州", "2026-11-26", "2026-11-26")] * 3
+        assert transport_calls == [("上海", "杭州", "2026-11-26")]
+        receipts = [tool for tool in payloads(updated, "tool.completed") if tool["name"] == WEATHER]
+        assert len({tool["tool_call_id"] for tool in receipts}) == 3
+        assert [tool["result"]["data"]["status"] for tool in receipts] == ["error", "error", "ok"]
+
+        exhausted, _, _ = await answer_waiting(api, receipt, updated, "重查天气")
+        assert "已达到查询次数" in payloads(exhausted, "message.completed")[-1]["content"]
+        assert len(weather_calls) == 3
+    assert len(workspace.models.planner_inputs) == 2
 
 
 @pytest.mark.asyncio
@@ -722,6 +829,59 @@ def followup_answer(events, command, revision=None):
     if revision is not None:
         body["followup_revision"] = revision
     return body
+
+
+@pytest.mark.asyncio
+async def test_public_literature_lookup_with_a_followup_mention(workspace, monkeypatch):
+    from src.healthcare_agent import pubmed
+
+    requests = []
+
+    async def ncbi(_client, endpoint, **params):
+        requests.append((endpoint, params))
+        if endpoint == "esearch":
+            return {"esearchresult": {"count": "2", "idlist": ["12345677", "12345678"]}}
+        return {"result": {
+            "12345677": {"title": "Synthetic study A"},
+            "12345678": {"title": "Synthetic study B"},
+        }}
+
+    monkeypatch.setattr(pubmed, "_eutils", ncbi)
+    workspace.models.decisions.append(("healthcare", None))
+    workspace.models.replies.append(ToolCall(
+        "search_public_literature", "pubmed_literature_search",
+        {"query": "2 型糖尿病 AND 运动", "limit": 2},
+    ))
+    async with workspace.serve() as api:
+        question = (
+            "复诊前我想先用 PubMed 查一下 2 型糖尿病和运动相关的医学文献，"
+            "只列两篇题录和链接。"
+        )
+        _, events = await ask(api, question)
+        assert events[-1]["type"] == "run.completed"
+        [dispatch] = payloads(events, "agent.dispatched")
+        [tool] = payloads(events, "tool.completed")
+        assert dispatch["agent"] == "healthcare" and tool["name"] == "pubmed_literature_search"
+        assert [item["url"] for item in tool["result"]["data"]["items"]] == [
+            "https://pubmed.ncbi.nlm.nih.gov/12345677/", "https://pubmed.ncbi.nlm.nih.gov/12345678/",
+        ]
+        assert requests == [
+            ("esearch", {"term": "type 2 diabetes AND physical activity", "retmax": 2}),
+            ("esummary", {"id": "12345677,12345678"}),
+        ]
+
+        planner_calls = len(workspace.models.planner_inputs)
+        _, local = await ask(api, "整理我的复诊报告和准备清单，我也查过 PubMed，先不用再查。")
+        assert payloads(local, "agent.dispatched")[0]["agent"] == "followup"
+        assert local[-1]["type"] == "run.waiting_for_input"
+        assert len(workspace.models.planner_inputs) == planner_calls
+
+        response = await api.post("/api/v1/chat/runs", json={
+            "messages": [{"role": "user", "content": question}],
+            "conversation_id": "conversation", "document_ids": ["a" * 32],
+        })
+        assert response.status_code == 422
+        assert "复诊资料区" in response.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -1089,6 +1249,44 @@ async def test_math_practice_resumes_grades_once_and_reviews_the_wrong_question(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_math_review_reads_graded_attempts_before_practice_completion(workspace, stopped):
+    route = {"route": "learning", "learning_skill": "math-practice"}
+    review = {**route, "math_practice": {"review": True}}
+    workspace.models.decisions.extend([
+        {**route, "math_practice": {"count": 2}}, review, review,
+    ])
+    async with workspace.serve() as api:
+        practice, first = await ask(api, "出两道一元一次方程题")
+        first_data = payloads(first, "tool.completed")[-1]["result"]["data"]
+        first_id = first_data["progress"]["question_ids"][0]
+        question = question_bank()[first_id]
+        wrong = next(letter for letter in question.options if letter != question.answer)
+        answered, path, body = await answer_waiting(api, practice, first, wrong)
+        assert answered[-1]["type"] == "run.waiting_for_input"
+        assert "已记入错题" in payloads(answered, "message.completed")[-1]["content"]
+        assert (await api.post(path, json=body)).json()["replayed"] is True
+        if stopped:
+            response = await api.post(f"/api/v1/chat/runs/{practice['run_id']}/cancel")
+            assert response.json()["status"] == "cancelled"
+
+        retry, retry_events = await ask(api, "重练错题")
+        assert retry_events[-1]["type"] == "run.waiting_for_input"
+        data = payloads(retry_events, "tool.completed")[-1]["result"]["data"]
+        assert data["progress"]["question_ids"] == [first_id]
+        graded, _, _ = await answer_waiting(api, retry, retry_events, question.answer)
+        assert graded[-1]["type"] == "run.completed"
+        if not stopped:
+            # The first run's final receipt repeats the earlier wrong answer.
+            ended, _, _ = await answer_waiting(api, practice, answered, "结束练习")
+            assert ended[-1]["type"] == "run.completed"
+
+        _, cleared = await ask(api, "还有错题吗？")
+        assert cleared[-1]["type"] == "run.completed"
+        assert "暂无可复练的错题" in payloads(cleared, "message.completed")[-1]["content"]
+
+
+@pytest.mark.asyncio
 async def test_math_practice_explains_when_fewer_questions_match(workspace):
     workspace.models.decisions.append({
         "route": "learning", "learning_skill": "math-practice",
@@ -1309,6 +1507,49 @@ async def test_followup_reference_and_site_file_do_not_replace_the_requested_pag
 
 
 @pytest.mark.asyncio
+async def test_followups_keep_user_constraints_for_the_same_page(workspace):
+    models = workspace.models
+    restriction = "只用中文，禁止建议修改 H1"
+    turns = [
+        (f"核对 {GUIDE}，{restriction}。", 1),
+        ("看看描述。", None),
+        ("检查导航词。", None),
+        ("按前面的约定再列建议。", None),
+        *[(f"继续核对项目 {index}。", None) for index in range(6)],
+        (f"换到 {OTHER}，看看标题怎么写。", 1),
+    ]
+    async with workspace.serve() as api:
+        for question, target_index in turns:
+            models.decisions.append(("seo", target_index))
+            models.replies.append("本轮核对完成。")
+            _, events = await ask(api, question)
+            assert events[-1]["type"] == "run.completed"
+    for index in (3, len(turns) - 2):
+        assert any(restriction in row["content"] for row in models.specialist_inputs[index])
+    assert all(restriction not in row["content"] for row in models.specialist_inputs[-1])
+
+
+@pytest.mark.asyncio
+async def test_course_followup_reads_the_users_request_without_replaying_evidence(workspace):
+    models = workspace.models
+    url = "https://courses.example/clinical-course.html"
+    original = "用医学人文考纲核对课程页。只列适用考试类别与出处，不要给改句。"
+    models.decisions.extend([("course_review", None), ("seo", None)])
+    models.replies.extend(["已核对适用范围。", "已补充公告出处。"])
+    async with workspace.serve() as api:
+        receipt, first = await ask(api, original)
+        completed, _, _ = await answer_waiting(api, receipt, first, url)
+        assert completed[-1]["type"] == "run.completed"
+        _, followup = await ask(api, "只展开刚才的出处。")
+        assert followup[-1]["type"] == "run.completed"
+    assert models.planner_inputs[-1]["previous_intent"] == original
+    user_lines = [
+        row["content"] for row in models.specialist_inputs[-1] if row["role"] == "user"
+    ]
+    assert user_lines == [original, url, "只展开刚才的出处。"]
+
+
+@pytest.mark.asyncio
 async def test_previous_healthcare_information_stays_out_of_followup_seo_turns(workspace):
     models = workspace.models
     private_note = "本地验证标志：私人备注 3210"
@@ -1433,49 +1674,6 @@ async def test_course_editor_gets_exact_page_and_verified_public_rule(workspace,
     assert material["page"]["source"] == "page_html"
     assert sentence in material["page"]["content_excerpt"]
     assert workspace.fetched == [url]
-
-
-@pytest.mark.asyncio
-async def test_followups_keep_user_constraints_for_the_same_page(workspace):
-    models = workspace.models
-    restriction = "只用中文，禁止建议修改 H1"
-    turns = [
-        (f"核对 {GUIDE}，{restriction}。", 1),
-        ("看看描述。", None),
-        ("检查导航词。", None),
-        ("按前面的约定再列建议。", None),
-        *[(f"继续核对项目 {index}。", None) for index in range(6)],
-        (f"换到 {OTHER}，看看标题怎么写。", 1),
-    ]
-    async with workspace.serve() as api:
-        for question, target_index in turns:
-            models.decisions.append(("seo", target_index))
-            models.replies.append("本轮核对完成。")
-            _, events = await ask(api, question)
-            assert events[-1]["type"] == "run.completed"
-    for index in (3, len(turns) - 2):
-        assert any(restriction in row["content"] for row in models.specialist_inputs[index])
-    assert all(restriction not in row["content"] for row in models.specialist_inputs[-1])
-
-
-@pytest.mark.asyncio
-async def test_course_followup_reads_the_users_request_without_replaying_evidence(workspace):
-    models = workspace.models
-    url = "https://courses.example/clinical-course.html"
-    original = "用医学人文考纲核对课程页。只列适用考试类别与出处，不要给改句。"
-    models.decisions.extend([("course_review", None), ("seo", None)])
-    models.replies.extend(["已核对适用范围。", "已补充公告出处。"])
-    async with workspace.serve() as api:
-        receipt, first = await ask(api, original)
-        completed, _, _ = await answer_waiting(api, receipt, first, url)
-        assert completed[-1]["type"] == "run.completed"
-        _, followup = await ask(api, "只展开刚才的出处。")
-        assert followup[-1]["type"] == "run.completed"
-    assert models.planner_inputs[-1]["previous_intent"] == original
-    user_lines = [
-        row["content"] for row in models.specialist_inputs[-1] if row["role"] == "user"
-    ]
-    assert user_lines == [original, url, "只展开刚才的出处。"]
 
 
 @pytest.mark.asyncio

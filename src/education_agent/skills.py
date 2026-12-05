@@ -4,7 +4,12 @@ from enum import StrEnum
 
 from src.agent.config import Skill, SkillRegistry
 from src.agent.tools.registry import ToolRegistry
-from src.education_agent.practice import MAX_QUESTIONS, MathPractice, update_review_ids
+from src.education_agent.practice import (
+    MAX_QUESTIONS,
+    MathPractice,
+    PracticeProgress,
+    update_review_ids,
+)
 from src.education_agent.resources import LearningResources
 from src.education_agent.teacher_exam import TeacherWrittenExam
 
@@ -77,12 +82,18 @@ def education_tools(
     raise KeyError(domain)
 
 
-def learning_history(receipts: list[dict]) -> dict[str, list[str]]:
-    review_ids: list[str] = []
+def learning_history(receipts: list[tuple[str, dict]]) -> dict[str, list[str]]:
+    review_ids: set[str] = set()
     completed_resources: set[str] = set()
-    for data in receipts:
-        if data.get("counts"):
-            review_ids = update_review_ids(review_ids, data["progress"])
+    recorded_attempts: dict[str, int] = {}
+    for run_id, data in receipts:
+        if progress := data.get("progress"):
+            attempts = PracticeProgress.model_validate(progress).attempts
+            recorded = recorded_attempts.get(run_id, 0)
+            if len(attempts) > recorded:
+                # Each practice receipt includes the entire group's attempt history.
+                update_review_ids(review_ids, attempts[recorded:])
+                recorded_attempts[run_id] = len(attempts)
         if resource_id := data.get("completed_resource_id"):
             completed_resources.add(resource_id)
-    return {"review_ids": review_ids, "completed_resources": sorted(completed_resources)}
+    return {"review_ids": sorted(review_ids), "completed_resources": sorted(completed_resources)}

@@ -16,9 +16,55 @@ _no_key_lock = asyncio.Lock()
 _last_request = 0.0
 
 
+# NCBI receives only terms assembled from this local, public vocabulary.
+_PUBLIC_TOPICS = {
+    "adolescent": ("adolescents", "teenagers", "青少年"),
+    "child": ("children", "儿童"),
+    "adult": ("adults", "成年人"),
+    "older adults": ("elderly", "老年人"),
+    "sleep duration": ("睡眠时长", "睡眠时间"),
+    "sleep quality": ("睡眠质量",),
+    "sleep": ("睡眠",),
+    "insomnia": ("失眠",),
+    "physical activity": ("exercise", "运动", "身体活动"),
+    "hypertension": ("high blood pressure", "高血压"),
+    "type 2 diabetes": ("type 2 diabetes mellitus", "2 型糖尿病", "2型糖尿病"),
+    "obesity": ("肥胖",),
+    "asthma": ("哮喘",),
+    "depression": ("抑郁", "抑郁症"),
+    "anxiety": ("焦虑",),
+    "diet": ("饮食",),
+    "nutrition": ("营养",),
+    "quality of life": ("生活质量",),
+}
+_TOPIC_ALIASES = {
+    alias: (topic,) for topic, aliases in _PUBLIC_TOPICS.items() for alias in (topic, *aliases)
+}
+_TOPIC_ALIASES.update(dict.fromkeys((
+    "adolescent sleep duration", "adolescents sleep duration", "青少年睡眠时长", "青少年睡眠时间",
+), ("adolescent", "sleep duration")))
+
+
+def _public_term(query: str) -> str | None:
+    normalized = " ".join(query.casefold().split())
+    parts = re.split(r"\s+and\s+|\s*[,，、]\s*", normalized)
+    if len(parts) > 4:
+        return None
+    topics: dict[str, None] = {}
+    for part in parts:
+        aliases = _TOPIC_ALIASES.get(part.removeprefix('"').removesuffix('"'))
+        if aliases is None:
+            return None
+        topics.update(dict.fromkeys(aliases))
+    return " AND ".join(topics) if len(topics) <= 4 else None
+
+
 class LiteratureQuery(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
-    query: str = Field(min_length=2, max_length=240, description="公开文献检索词，尽量使用英文")
+    query: str = Field(min_length=2, max_length=240, description=(
+        "从下列公开主题中选择一至四项，以 AND 连接。不要粘贴原始问题或记录。支持主题："
+        + ", ".join(_PUBLIC_TOPICS)
+    ))
     from_year: int | None = Field(default=None, ge=1900, le=2100, description="发文年份下限")
     until_year: int | None = Field(default=None, ge=1900, le=2100, description="发文年份上限")
     limit: int = Field(default=3, ge=1, le=5)
@@ -75,7 +121,13 @@ class PubMedLiteratureSearch(HealthcareTool):
             return ToolResult(
                 success=False, error_code="INVALID_YEAR_RANGE", error="起始年份晚于结束年份。",
             )
-        params: dict[str, int | str] = {"term": options.query, "retmax": options.limit}
+        term = _public_term(options.query)
+        if term is None:
+            return ToolResult(
+                success=False, error_code="PUBMED_TOPIC_NOT_SUPPORTED",
+                error="本次未向 PubMed 发送请求。请用支持的公开研究主题检索，例如青少年与睡眠时长。",
+            )
+        params: dict[str, int | str] = {"term": term, "retmax": options.limit}
         if options.from_year or options.until_year:
             params.update(
                 datetype="pdat",
@@ -106,6 +158,6 @@ class PubMedLiteratureSearch(HealthcareTool):
             summary = "PubMed 未检索到匹配的题录。可以换一组关键词或放宽日期。"
         return self.cards(
             "PubMed 文献检索", "PubMed · NCBI", summary, items,
-            status=RuleStatus.MATCHED if items else RuleStatus.NO_RECORD, query=options.query,
+            status=RuleStatus.MATCHED if items else RuleStatus.NO_RECORD, query=term,
             hit_count=total, answer=summary,
         )

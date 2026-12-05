@@ -22,11 +22,27 @@ _EXPLICIT_INTENT = re.compile(
     r"随访|复诊|复查.{0,8}(?:记录|报告|材料)|回访.{0,8}(?:记录|药师|提纲)|检查报告.{0,8}(?:对照|对比)"
 )
 _PUBLIC_SITE_REQUEST = re.compile(r"\bseo\b|网页|站点|页面标题|落地页", re.I)
+_LITERATURE_LOOKUP = re.compile(
+    r"(?:查|找|搜|检索)[^。；\n]{0,32}(?:\bpubmed\b|医学文献|文献题录|\bpmid\b)"
+    r"|\bpubmed\b[^。；\n]{0,12}(?:查|找|搜|检索)",
+    re.I,
+)
+_LOCAL_MATERIAL_REQUEST = re.compile(
+    r"复诊(?:前)?(?:准备)?清单|(?:整理|核对|对照|对比).{0,16}(?:病历|报告|资料|预约单)"
+    r"|(?:我(?:的|上传的)|这份|上传|导入).{0,12}(?:病历|报告|资料|门诊小结|预约单|日常记录)"
+)
 _EMPTY_SCHEMA = {"type": "object", "properties": {}, "additionalProperties": False}
 
 
-def explicit_followup(text: str) -> bool:
-    return bool(_EXPLICIT_INTENT.search(text) and not _PUBLIC_SITE_REQUEST.search(text))
+def explicit_followup(text: str, *, has_attachments: bool = False) -> bool:
+    if not _EXPLICIT_INTENT.search(text) or _PUBLIC_SITE_REQUEST.search(text):
+        return False
+    # Keep uploaded material in the local workflow even if the request mentions PubMed.
+    return bool(
+        has_attachments
+        or _LOCAL_MATERIAL_REQUEST.search(text)
+        or not _LITERATURE_LOOKUP.search(text)
+    )
 
 
 class FollowupCommand(StrEnum):

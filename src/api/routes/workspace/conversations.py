@@ -361,7 +361,7 @@ async def create_run(
 ) -> ConversationRunResponse:
     latest = body.messages[-1].content
     if body.document_ids:
-        if explicit_followup(latest):
+        if explicit_followup(latest, has_attachments=True):
             raise HTTPException(422, "请从复诊资料区上传报告，通用附件用于普通文档问答。")
         if not workspace_key:
             raise HTTPException(404, "选中资料不存在或无法访问。")

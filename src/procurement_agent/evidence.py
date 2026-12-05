@@ -13,6 +13,8 @@ from src.procurement_agent.models import PriceBasis, Quote, Record, RecordKind, 
 _NUMBER = re.compile(r"(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\d.])")
 _FOREIGN_CURRENCY = re.compile(r"\b(?:USD|EUR|HKD|JPY|GBP)\b|美元|欧元|港币|日元|英镑", re.I)
 _CONDITIONAL_FEE = re.compile(r"满|超过|达到|以上|以下|仅限|估算|预计|待确认")
+_FEE_SCOPE_LABEL = r"(?:费用|运费|税费|附加费|优惠)(?:适用|对应|计价)数量"
+_FEE_MARKER = r"(?:费用|运费|邮费|配送费|包邮|含税|税费|附加费用?|优惠|折扣)"
 _PRICE_TERMS = {
     "shipping_cny": (
         r"运费|邮费|配送费",
@@ -66,21 +68,22 @@ def _has_date(value: date | None, text: str) -> bool:
     )
 
 
-def _table_amount(quote: Quote, label: str, amount: Decimal) -> bool:
+def _table_amounts(quote: Quote, label: str) -> set[Decimal]:
     lines = quote.evidence.splitlines()
     if len(lines) < 2:
-        return False
+        return set()
     separator = "|" if "|" in lines[0] else ","
     headers, *rows = csv.reader(lines, delimiter=separator)
     fields = [index for index, header in enumerate(headers) if re.search(label, header)]
-    return any(
-        index < len(row) and amount in _numbers(row[index])
+    return {
+        value
         for row in rows
         if quote.supplier in " ".join(row)
         and quote.item in " ".join(row)
         and (not quote.specification or quote.specification in " ".join(row))
-        for index in fields
-    )
+        for index in fields if index < len(row)
+        for value in _numbers(row[index])
+    }
 
 
 def _labeled_amount(text: str, label: str, amount: Decimal) -> bool:
@@ -113,17 +116,37 @@ def _tier_supported(tier: Tier, quote: Quote) -> bool:
             len(quote.tiers) == 1
             and tier.minimum == 1
             and tier.maximum is None
-            and (supported or _table_amount(quote, label, tier.price_cny))
+            and (supported or tier.price_cny in _table_amounts(quote, label))
         )
     terms = _numbers(evidence)
     return (
-        (supported or (len(quote.tiers) == 1 and _table_amount(quote, label, tier.price_cny)))
+        (supported or (len(quote.tiers) == 1 and tier.price_cny in _table_amounts(quote, label)))
         and (tier.minimum == 1 or tier.minimum in terms)
         and (tier.maximum is None or tier.maximum in terms)
     )
 
 
-def _known_fee(field: str, quote: Quote, numbers: set[Decimal]) -> Decimal | None:
+def _fee_quantities(quote: Quote) -> set[int]:
+    amounts = _table_amounts(quote, _FEE_SCOPE_LABEL)
+    if quote.unit:
+        text = normalize("NFKC", quote.evidence)
+        unit = re.escape(normalize("NFKC", quote.unit))
+        quantity = rf"({_NUMBER.pattern})\s*{unit}"
+        for pattern in (
+            rf"{quantity}\s*(?:时|的|都)?\s*{_FEE_MARKER}",
+            rf"(?:买|购买|订购|按)\s*{quantity}\s*[,，]\s*{_FEE_MARKER}",
+            rf"{_FEE_MARKER}\s*[:=]?\s*(?:[¥￥]?\s*{_NUMBER.pattern}\s*元)?\s*\(?\s*"
+            rf"(?:适用(?:于)?|对应|仅限|限|按|/\s*(?:每)?)\s*{quantity}",
+            rf"{_FEE_SCOPE_LABEL}\s*[:=为]?\s*{quantity}",
+        ):
+            amounts.update(Decimal(value.replace(",", "")) for value in re.findall(pattern, text))
+    return {
+        int(amount) for amount in amounts
+        if 1 <= amount <= 1_000_000 and amount == amount.to_integral_value()
+    }
+
+
+def _known_fee(field: str, quote: Quote, quantity: int | None) -> Decimal | None:
     amount = getattr(quote, field)
     terms, zero_terms = _PRICE_TERMS[field]
     if amount is None:
@@ -137,12 +160,12 @@ def _known_fee(field: str, quote: Quote, numbers: set[Decimal]) -> Decimal | Non
         )
         for clause in clauses
     )
-    if not confirmed and not _table_amount(quote, terms, amount):
+    if not confirmed and amount not in _table_amounts(quote, terms):
         return None
     if (
         field == "discount_cny"
         and (
-            quote.charges_for_quantity not in numbers
+            quantity is None
             or not re.search(r"已确认|本单已享|实际优惠", quote.evidence)
         )
         and amount > 0
@@ -157,11 +180,14 @@ def grounded_quote(quote: Quote, text: str) -> Quote | None:
         return None
     numbers = _numbers(source)
     cny = not _FOREIGN_CURRENCY.search(source)
+    fee_quantities = _fee_quantities(quote)
+    fee_quantity = next(iter(fee_quantities)) if len(fee_quantities) == 1 else None
     updates = {
         field: value if value in numbers else None
-        for field in ("pack_size", "minimum_quantity", "charges_for_quantity")
+        for field in ("pack_size", "minimum_quantity")
         if (value := getattr(quote, field)) is not None
     }
+    updates["charges_for_quantity"] = fee_quantity
     updates.update(
         {
             field: value if value in source else None
@@ -169,9 +195,10 @@ def grounded_quote(quote: Quote, text: str) -> Quote | None:
             if (value := getattr(quote, field)) is not None
         }
     )
-    updates.update(
-        {field: _known_fee(field, quote, numbers) if cny else None for field in _PRICE_TERMS}
-    )
+    updates.update({
+        field: _known_fee(field, quote, fee_quantity) if cny and len(fee_quantities) <= 1 else None
+        for field in _PRICE_TERMS
+    })
     arrival_terms = [
         clause
         for clause in re.split(r"[，。；;\n]", source)
