@@ -268,7 +268,7 @@ class OpenTelemetryExporter:
                 "recovery_blocked",
             }),
             ("completion_mode", {
-                "normal", "budget_limit", "duplicate_tool_guard", "failed", "cancelled",
+                "normal", "budget_limit", "tool_budget_limit", "duplicate_tool_guard", "failed", "cancelled",
                 "recovering", "recovery_blocked",
             }),
         ):

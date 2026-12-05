@@ -1,3 +1,4 @@
+import { toolLimitLabel } from '../state/taskStatus'
 import {
   ApartmentOutlined, ArrowLeftOutlined, CalendarOutlined, ClockCircleOutlined, ExclamationCircleOutlined, FileTextOutlined,
   PullRequestOutlined, ReloadOutlined, RightOutlined, SearchOutlined, ToolOutlined, WarningOutlined,
@@ -40,7 +41,7 @@ const timeOptions = [{ value: 24, label: '最近 24 小时' }, { value: 168, lab
 const severityLabels: Record<string, string> = {
   CRITICAL: '严重', ERROR: '错误', WARNING: '警告', INFO: '信息', DEBUG: '调试',
 }
-const traceOptions = ['全部状态', '进行中', '已完成', '部分完成', '失败', '等待补充', '已停止', '已中断']
+const traceOptions = ['全部状态', '进行中', '已完成', '部分完成', toolLimitLabel, '失败', '等待补充', '已停止', '已中断']
 const executionStates: Record<string, { text: string, tone: string }> = {
   RUNNING: { text: '进行中', tone: 'running' },
   COMPLETED: { text: '已完成', tone: 'success' },
@@ -192,11 +193,12 @@ function readJsonFields(value?: string): Record<string, unknown> {
 function traceMetadata(trace: ObservabilityTrace) {
   const payload = readJson(trace.metadata_json)
   if (!payload || typeof payload !== 'object') return {}
-  return payload as { application_run_id?: string, application_status?: string, partial?: boolean }
+  return payload as { application_run_id?: string, application_status?: string, partial?: boolean, completion_mode?: string }
 }
 
 function traceState(trace: ObservabilityTrace) {
-  const { application_status: applicationStatus, partial } = traceMetadata(trace)
+  const { application_status: applicationStatus, partial, completion_mode: completionMode } = traceMetadata(trace)
+  if (completionMode === 'tool_budget_limit') return { text: toolLimitLabel, tone: 'waiting' }
   if (applicationStatus === 'waiting_for_input') return { text: '等待补充', tone: 'waiting' }
   if (partial && trace.status === 'COMPLETED') return { text: '部分完成', tone: 'waiting' }
   return executionStates[trace.status] ?? { text: trace.status, tone: 'neutral' }

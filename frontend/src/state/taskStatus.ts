@@ -1,5 +1,7 @@
 import type { ChatMessage, Conversation } from '../types/agent'
 
+export const toolLimitLabel = '达到工具调用上限，已停止'
+
 const labels: Record<string, [string, string]> = {
   PENDING: ['准备中', 'running'], RUNNING: ['进行中', 'running'], RECOVERING: ['恢复中', 'running'],
   WAITING_FOR_INPUT: ['等待补充', 'waiting'], RECOVERY_BLOCKED: ['恢复受阻', 'error'],
@@ -7,7 +9,8 @@ const labels: Record<string, [string, string]> = {
   CANCELLED: ['已停止', 'neutral'],
 }
 
-export function taskStatus(status?: string, partial?: boolean) {
+export function taskStatus(status?: string, partial?: boolean, completionMode?: string) {
+  if (completionMode === 'tool_budget_limit') return [toolLimitLabel, 'waiting']
   const key = status?.toUpperCase()
   return labels[key === 'COMPLETED' && partial ? 'PARTIAL' : key ?? ''] ?? ['状态待同步', 'neutral']
 }

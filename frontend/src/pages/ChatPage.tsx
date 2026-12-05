@@ -222,6 +222,7 @@ function runReply(turn: SavedAgentRun, state: RunState, existing?: ChatMessage, 
     throughSequence: Math.max(state.lastSequence, turn.afterSequence),
     error: state.error,
     partial: state.partial,
+    completionMode: state.completionMode,
     inputRequest: state.status === 'waiting_for_input' ? state.humanInput : undefined,
     followupKey: state.agentRuns.some(item => item.agent === 'followup') ? turn.followupKey : undefined,
   }
@@ -368,7 +369,10 @@ export function ChatPage() {
   const dockDetails = dialogWidth >= (dockHistory ? 1310 : 1080)
   const showDetails = detailsOpen ?? Boolean(xxl && dockDetails)
   const partial = currentStatus === 'completed' && (readingHistory ? historyReply?.partial : taskReply?.partial)
-  const [statusLabel, statusTone] = taskStatus(creationError ? 'failed' : currentStatus, partial)
+  const [statusLabel, statusTone] = taskStatus(
+    creationError ? 'failed' : currentStatus, partial,
+    creationError ? undefined : (readingHistory ? historyReply : taskReply)?.completionMode,
+  )
   const pendingInput = pendingSubmission || awaitingFollowup ? undefined : waitingRequest
   const failed = currentStatus === 'failed' || currentStatus === 'recovery_blocked'
   const firstReplyIndex = actionRunId ? active.messages.findIndex(message => message.runId === actionRunId) : -1
@@ -1302,7 +1306,7 @@ export function ChatPage() {
   const timeline = (
     <ExecutionTimeline
       key={liveDetails ? liveId : detailReply?.id}
-      stage={liveDetails ? run.stage : detailStatus && taskStatus(detailStatus, detailReply?.partial)[0]}
+      stage={liveDetails ? run.stage : detailStatus && taskStatus(detailStatus, detailReply?.partial, detailReply?.completionMode)[0]}
       started={Boolean(liveDetails || detailReply?.runId)}
       agentRuns={liveDetails ? run.agentRuns : detailReply?.agentRuns}
       skills={liveDetails ? run.skills : detailReply?.skills}

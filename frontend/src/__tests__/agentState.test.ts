@@ -131,6 +131,7 @@ describe('reduceAgentEvent', () => {
   })
 
   it.each([
+    ['tool_budget_limit', '达到工具调用上限，已停止'],
     ['budget_limit', '已基于现有证据完成'],
     ['output_truncated', '回复未完整生成'],
     ['remaining_tasks', '还有待处理事项'],

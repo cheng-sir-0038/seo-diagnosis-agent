@@ -421,7 +421,7 @@ class AgentChatHarnessStore:
                 ).order_by(AgentRunCheckpointRow.checkpoint_no.desc()).limit(1).scalar_subquery()
                 completion = select(AgentRunEventRow.payload_json).where(
                     AgentRunEventRow.agent_run_id == run_id,
-                    AgentRunEventRow.event_type == "run.completed",
+                    AgentRunEventRow.event_type.in_(("run.completed", "run.failed")),
                 ).order_by(AgentRunEventRow.sequence.desc()).limit(1).scalar_subquery()
                 rows = await session.execute(
                     query.add_columns(checkpoint_stage, completion).limit(max(1, min(limit, 500)))
@@ -432,6 +432,10 @@ class AgentChatHarnessStore:
                         "can_resume": _can_resume(task.status, stage, task.error_message),
                         "partial": task.status == "COMPLETED"
                         and _json(completed_payload, {}).get("partial") is True,
+                        "completion_mode": (
+                            "tool_budget_limit" if stage == TOOL_BUDGET_EXHAUSTED
+                            else _json(completed_payload, {}).get("completion_mode")
+                        ),
                     }
                     for task, thread_key, stage, completed_payload in rows
                 ]

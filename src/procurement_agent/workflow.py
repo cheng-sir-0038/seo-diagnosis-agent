@@ -441,7 +441,10 @@ async def run_procurement(
             },
         )
     except _ToolBudgetError:
-        await _finish(executor, run, "本次整理已达到查询次数，已有结果保留在对话里。")
+        await executor.stop_at_tool_limit(
+            run, "本次采购已达到查询次数，尚未完成本次整理。此前的结果保留在对话里。"
+            "如需继续整理，可发起新的采购任务。",
+        )
         return
     if not report.success:
         await _finish(executor, run, "本次资料未能整理，请核对数量、规格和费用后再试。")

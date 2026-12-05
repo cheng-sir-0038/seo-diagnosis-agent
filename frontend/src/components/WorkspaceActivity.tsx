@@ -26,9 +26,11 @@ const statusIcons: Partial<Record<string, typeof SyncOutlined>> = {
   error: ExclamationCircleOutlined,
 }
 
-function TaskStatus({ status, showIcon = false }: { status?: string; showIcon?: boolean }) {
+function TaskStatus({ status, completionMode, showIcon = false }: {
+  status?: string; completionMode?: string | null; showIcon?: boolean
+}) {
   if (!status) return null
-  const [label, tone] = taskStatus(status)
+  const [label, tone] = taskStatus(status, undefined, completionMode ?? undefined)
   const Icon = showIcon ? statusIcons[tone] : undefined
   return <span className={`workspace-state workspace-state-${tone}`}>{Icon && <Icon aria-hidden="true" />}{label}</span>
 }
@@ -165,7 +167,7 @@ export function ConversationHistory({ conversations, activeId, onOpen, compact =
                     {snippet && <span className="workspace-history-snippet">{snippet}</span>}
                     <time dateTime={updatedAt}>{formatActivityTime(updatedAt)}</time>
                   </span>
-                  <TaskStatus status={status} />
+                  <TaskStatus status={status} completionMode={task?.completion_mode ?? conversation.messages.at(-1)?.completionMode} />
                 </button>
               </li>
             )
@@ -288,7 +290,7 @@ export function WorkspaceActivity({ conversations, onOpen, recent = false }: {
                   <span className="workspace-row-icon" title={row.specialist ? name : undefined}><Icon aria-hidden="true" /></span>
                   <strong title={row.title}>{row.title}</strong>
                   <time dateTime={row.updated_at}>{formatActivityTime(row.updated_at)}</time>
-                  <TaskStatus status={row.status} showIcon={recent} />
+                  <TaskStatus status={row.status} completionMode={row.completion_mode} showIcon={recent} />
                   <RightOutlined aria-hidden="true" />
                 </button>
               </li>

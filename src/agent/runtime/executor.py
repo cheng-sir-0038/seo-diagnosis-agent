@@ -151,6 +151,8 @@ class AgentExecutor:
             run.error = str(exc)
             run.finished_at = datetime.now(UTC)
             failure_stage = exc.stage if isinstance(exc, _RunNotResumableError) else "failed"
+            if failure_stage == TOOL_BUDGET_EXHAUSTED:
+                run.completion_mode = "tool_budget_limit"
             try:
                 await self.checkpoint(run, stage=failure_stage)
                 if self.persistence is not None:
@@ -227,6 +229,12 @@ class AgentExecutor:
     async def complete_specialist(self, run: AgentRun) -> None:
         if payload := _specialist_payload(run):
             await self.emit(run, _SPECIALIST_COMPLETED, payload)
+
+    async def stop_at_tool_limit(self, run: AgentRun, notice: str) -> None:
+        run.human_input = None
+        run.partial = True
+        run.completion_mode = "tool_budget_limit"
+        await self.run_turns(run, evidence_answer=lambda _: notice)
 
     async def required_tool(self, run: AgentRun, call: ToolCall) -> ToolResult:
         """执行工作流指定的取证步骤，恢复时沿用同一调用的成功回执。"""

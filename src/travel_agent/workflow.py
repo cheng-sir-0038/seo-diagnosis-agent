@@ -546,10 +546,10 @@ async def run_travel(
             data.update(snapshot=snapshot, comparison_key=comparison_key)
         snapshot = data["snapshot"]
     except _ToolBudgetError:
-        await _finish(
-            executor,
+        await executor.stop_at_tool_limit(
             run,
-            "本次行程已达到查询次数，已有结果保留在对话里。需要继续调整时，可发起新的行程规划。",
+            "本次行程已达到查询次数，尚未完成本次调整。此前的结果保留在对话里。"
+            "如需继续调整，可发起新的行程规划。",
         )
         return
     verification = data.get("conditions_to_verify", [])

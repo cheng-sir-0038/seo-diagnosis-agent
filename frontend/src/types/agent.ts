@@ -131,6 +131,7 @@ export interface ChatMessage {
   afterSequence?: number
   throughSequence?: number
   partial?: boolean
+  completionMode?: string
   inputRequest?: HumanInputRequest
   followupKey?: string
 }
@@ -172,6 +173,7 @@ export interface WorkspaceTaskRow {
   status: string
   can_resume: boolean
   partial: boolean
+  completion_mode?: string | null
   created_at: string
   updated_at: string
 }

@@ -1,5 +1,6 @@
 import { isSpecialist, readSpecialistProfile, specialistStatusLabels, type SpecialistStatus } from '../specialists'
 import type { AgentEvent, AgentEventType, AppliedSkill, RenderHint, RunState, SpecialistRun, ToolRun } from '../types/agent'
+import { toolLimitLabel } from './taskStatus'
 import type { AgentRunDetail } from '../services/agentApi'
 
 export const initialRunState: RunState = {
@@ -22,6 +23,7 @@ const stageLabels: Record<string, string> = {
 }
 
 const partialCompletionLabels: Record<string, string> = {
+  tool_budget_limit: toolLimitLabel,
   output_truncated: '回复未完整生成',
   remaining_tasks: '还有待处理事项',
 }
@@ -206,7 +208,9 @@ export function reduceAgentEvent(state: RunState, event: AgentEvent): RunState {
     }
     case 'run.failed':
       return {
-        ...base, status: 'failed', humanInput: undefined, stage: '执行失败',
+        ...base, status: 'failed', humanInput: undefined,
+        stage: event.payload.failure_reason === 'tool_budget_exhausted' ? toolLimitLabel : '执行失败',
+        completionMode: event.payload.failure_reason === 'tool_budget_exhausted' ? 'tool_budget_limit' : undefined,
         assistantText: event.payload.failure_reason === 'model_output_blocked' ? '' : base.assistantText,
         agentRuns: stopOpenSpecialists(base.agentRuns),
         tools: stopOpenTools(state.tools),

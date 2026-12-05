@@ -123,6 +123,7 @@ class WorkspaceTaskRow(BaseModel):
     status: str
     can_resume: bool
     partial: bool
+    completion_mode: str | None = None
     created_at: str
     updated_at: str
 

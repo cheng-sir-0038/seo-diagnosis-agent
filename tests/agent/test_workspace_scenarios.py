@@ -288,6 +288,28 @@ async def test_tool_budget_exhaustion_reports_terminal_status(workspace, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_procurement_tool_limit_reports_incomplete(workspace, monkeypatch):
+    monkeypatch.setattr(chat.settings, "agent_max_tool_calls", 1)
+    monkeypatch.setattr(chat.settings, "taobao_tbk_app_key", SecretStr(""))
+    monkeypatch.setattr(chat.settings, "taobao_tbk_local_catalog", False)
+    workspace.models.decisions.append({
+        "route": "shopping_procurement",
+        "procurement": {
+            "procedure": "compare",
+            "needs": [{"item": "纸杯", "specification": "200ml", "unit": "个", "quantity": 60}],
+        },
+    })
+    async with workspace.serve() as api:
+        receipt, events = await ask(api, "帮我比价，采购60个200ml纸杯。")
+        assert events[-1]["type"] == "run.completed"
+        assert events[-1]["payload"]["partial"] is True
+        assert events[-1]["payload"]["completion_mode"] == "tool_budget_limit"
+        assert not any(call["name"] == PROCUREMENT_COMPARE for call in payloads(events, "tool.started"))
+        detail = (await api.get(f"/api/v1/chat/runs/{receipt['run_id']}")).json()
+        assert detail["can_resume"] is False
+
+
+@pytest.mark.asyncio
 async def test_long_procurement_request_keeps_conditions_for_routing(workspace, monkeypatch):
     monkeypatch.setattr(chat.settings, "taobao_tbk_app_key", SecretStr(""))
     monkeypatch.setattr(chat.settings, "taobao_tbk_local_catalog", False)
@@ -669,6 +691,17 @@ async def test_trip_weather_retry_reuses_other_receipts_and_keeps_attempts(works
 
         exhausted, _, _ = await answer_waiting(api, receipt, updated, "重查天气")
         assert "已达到查询次数" in payloads(exhausted, "message.completed")[-1]["content"]
+        assert exhausted[-1]["payload"] == {
+            "status": "completed", "partial": True, "completion_mode": "tool_budget_limit",
+        }
+        assert travel_result(exhausted, COMPARE)["revision"] == travel_result(updated, COMPARE)["revision"]
+        detail = (await api.get(f"/api/v1/chat/runs/{receipt['run_id']}")).json()
+        assert detail["can_resume"] is False
+        tasks = (await api.get("/api/v1/chat/tasks", params={"conversation_id": "conversation"})).json()
+        assert tasks[0]["completion_mode"] == "tool_budget_limit"
+        assert tasks[0]["partial"] is True
+        assert (await api.post(f"/api/v1/chat/runs/{receipt['run_id']}/resume")).status_code == 409
+
         assert len(weather_calls) == 3
     assert len(workspace.models.planner_inputs) == 2
 
